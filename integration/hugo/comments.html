@@ -1,0 +1,110 @@
+{{- $cfg := site.Params.comments -}}
+{{- $token := "" -}}
+{{- with site.Data.comments_token -}}
+  {{- with .token -}}
+    {{- $token = . -}}
+  {{- end -}}
+{{- end -}}
+{{- if and $cfg.enabled $token -}}
+<section
+  class="comments"
+  id="comments"
+  aria-labelledby="comments-heading"
+  data-comments
+  data-comments-endpoint="{{ $cfg.endpoint }}"
+  data-comments-site="{{ $cfg.site }}"
+  data-comments-post="{{ .RelPermalink }}"
+  data-comments-url="{{ .Permalink }}"
+  data-comments-lang="{{ site.Language.Lang }}"
+  data-comments-token="{{ $token }}"
+  data-msg-loading="{{ i18n "comments_loading" }}"
+  data-msg-empty="{{ i18n "comments_empty" }}"
+  data-msg-error="{{ i18n "comments_load_error" }}"
+  data-msg-sending="{{ i18n "comments_sending" }}"
+  data-msg-sent="{{ i18n "comments_sent" }}"
+  data-msg-submit-error="{{ i18n "comments_submit_error" }}"
+>
+  <header class="comments-header">
+    <p class="kicker mono">{{ i18n "comments_kicker" }}</p>
+    <h2 id="comments-heading">{{ i18n "comments_heading" }}</h2>
+  </header>
+
+  <p class="comments-status mono" role="status" aria-live="polite" data-comment-list-status>{{ i18n "comments_loading" }}</p>
+  <ol class="comment-list" data-comment-list hidden></ol>
+
+  <form class="comment-form" method="post" action="{{ $cfg.endpoint }}/v1/comments" aria-labelledby="comment-form-heading" data-comment-form>
+    <h3 id="comment-form-heading">{{ i18n "comments_form_heading" }}</h3>
+
+    <div class="comment-field">
+      <label for="comment-author">{{ i18n "comments_label_name" }} <span aria-hidden="true">*</span></label>
+      <span id="comment-author-hint" class="field-hint">{{ i18n "comments_hint_name" }}</span>
+      <input
+        id="comment-author"
+        name="author"
+        type="text"
+        autocomplete="name"
+        enterkeyhint="next"
+        required
+        maxlength="80"
+        aria-invalid="false"
+        aria-describedby="comment-author-hint"
+        data-error="comment-author-error"
+      >
+      <p id="comment-author-error" class="field-error">{{ i18n "comments_error_name" }}</p>
+    </div>
+
+    <div class="comment-field">
+      <label for="comment-email">{{ i18n "comments_label_email" }} <span aria-hidden="true">*</span></label>
+      <span id="comment-email-hint" class="field-hint">{{ i18n "comments_hint_email" }}</span>
+      <input
+        id="comment-email"
+        name="email"
+        type="email"
+        inputmode="email"
+        autocomplete="email"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+        enterkeyhint="next"
+        required
+        maxlength="254"
+        aria-invalid="false"
+        aria-describedby="comment-email-hint"
+        data-error="comment-email-error"
+      >
+      <p id="comment-email-error" class="field-error">{{ i18n "comments_error_email" }}</p>
+    </div>
+
+    <div class="comment-field">
+      <label for="comment-body">{{ i18n "comments_label_body" }} <span aria-hidden="true">*</span></label>
+      <span id="comment-body-hint" class="field-hint">{{ i18n "comments_hint_body" }}</span>
+      <textarea
+        id="comment-body"
+        name="body"
+        rows="4"
+        required
+        minlength="2"
+        maxlength="4000"
+        aria-invalid="false"
+        aria-describedby="comment-body-hint"
+        data-error="comment-body-error"
+      ></textarea>
+      <p id="comment-body-error" class="field-error">{{ i18n "comments_error_body" }}</p>
+    </div>
+
+    <div class="comment-hp" aria-hidden="true">
+      <label for="comment-website">Website</label>
+      <input id="comment-website" name="website" type="text" tabindex="-1" autocomplete="off">
+    </div>
+
+    <div class="comment-actions">
+      <button type="submit" class="btn btn-primary" data-comment-submit>{{ i18n "comments_submit" }}</button>
+    </div>
+
+    <p class="comment-form-status" role="status" aria-live="polite" data-comment-form-status></p>
+    <noscript>
+      <p class="field-hint">{{ i18n "comments_noscript" }}</p>
+    </noscript>
+  </form>
+</section>
+{{- end -}}

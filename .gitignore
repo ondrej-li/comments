@@ -1,0 +1,7 @@
+bin/
+*.db
+*.db-shm
+*.db-wal
+*.pem
+sites.toml
+.DS_Store

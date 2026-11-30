@@ -1,0 +1,50 @@
+# /etc/comments/sites.toml — configuration for comments-server
+# Permissions: 0640 root:comments (or root:deploy)
+
+[server]
+listen = "127.0.0.1:8091"
+public_url = "https://comments.ondralinek.cz"
+db_path = "/var/lib/comments/comments.db"
+magic_key_file = "/etc/comments/keys/magic.ec.key.pem"
+trust_proxy = true
+max_skew_seconds = 120
+
+[smtp]
+addr = "127.0.0.1:25"
+from = "comments@ondralinek.cz"
+# Optional if relaying via submission port 587:
+# username = ""
+# password = ""
+# starttls = false
+
+[ratelimit]
+get_per_minute = 60
+get_burst = 20
+post_per_10min = 5
+post_burst = 3
+verify_per_minute = 30
+verify_burst = 10
+email_per_hour = 3
+email_burst = 2
+
+[site.ai]
+name = "AI — Ondra Linek"
+origin = "https://ai.ondralinek.cz"
+public_key_file = "/etc/comments/keys/ai.ec.pub.pem"
+default_lang = "en"
+from_email = "comments@ondralinek.cz"
+# Optional build-token expiration (e.g. "168h" if site-deploy rebuilds daily/weekly):
+# max_token_age = "168h"
+
+# Add more blogs here later (no server code changes needed):
+# [site.kcna]
+# name = "Novinky z KLDR"
+# origin = "https://kcna.ondralinek.cz"
+# public_key_file = "/etc/comments/keys/kcna.ec.pub.pem"
+# default_lang = "cs"
+#
+# [site.go-blog]
+# name = "Go Blog"
+# origin = "https://go.ondralinek.cz"
+# public_key_file = "/etc/comments/keys/go-blog.ec.pub.pem"
+# default_lang = "cs"

@@ -1,0 +1,24 @@
+[Unit]
+Description=Generic signed comments backend (comments.ondralinek.cz)
+After=network-online.target postfix.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=comments
+Group=comments
+ExecStart=/usr/local/bin/comments-server -config /etc/comments/sites.toml
+Restart=always
+RestartSec=5
+StateDirectory=comments
+StateDirectoryMode=0750
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+ReadWritePaths=/var/lib/comments
+ReadOnlyPaths=/etc/comments
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,194 @@
+package config
+
+import (
+	"crypto/ecdsa"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+	ccrypto "github.com/ondrej-li/comments/internal/crypto"
+)
+
+// Config holds the full runtime configuration for comments-server.
+type Config struct {
+	Server    ServerConfig          `toml:"server"`
+	SMTP      SMTPConfig            `toml:"smtp"`
+	RateLimit RateLimitConfig       `toml:"ratelimit"`
+	Sites     map[string]SiteConfig `toml:"site"`
+}
+
+type ServerConfig struct {
+	Listen       string `toml:"listen"`
+	PublicURL    string `toml:"public_url"`
+	DBPath       string `toml:"db_path"`
+	MagicKeyFile string `toml:"magic_key_file"`
+	TrustProxy   bool   `toml:"trust_proxy"`
+	MaxSkewSec   int    `toml:"max_skew_seconds"`
+}
+
+type SMTPConfig struct {
+	Addr     string `toml:"addr"`
+	From     string `toml:"from"`
+	Username string `toml:"username"`
+	Password string `toml:"password"`
+	StartTLS bool   `toml:"starttls"`
+}
+
+type RateLimitConfig struct {
+	GetPerMinute        float64 `toml:"get_per_minute"`
+	GetBurst            int     `toml:"get_burst"`
+	PostPer10Min        float64 `toml:"post_per_10min"`
+	PostBurst           int     `toml:"post_burst"`
+	VerifyPerMinute     float64 `toml:"verify_per_minute"`
+	VerifyBurst         int     `toml:"verify_burst"`
+	EmailCooldownPerHr  float64 `toml:"email_per_hour"`
+	EmailCooldownBurst  int     `toml:"email_burst"`
+}
+
+type SiteConfig struct {
+	Name          string `toml:"name"`
+	Origin        string `toml:"origin"`
+	PublicKey     string `toml:"public_key"`
+	PublicKeyFile string `toml:"public_key_file"`
+	MaxTokenAge   string `toml:"max_token_age"`
+	DefaultLang   string `toml:"default_lang"`
+	FromEmail     string `toml:"from_email"`
+
+	// Populated during Load/Compile.
+	ID              string           `toml:"-"`
+	PubKey          *ecdsa.PublicKey `toml:"-"`
+	MaxTokenAgeDur  time.Duration    `toml:"-"`
+}
+
+// Load parses a TOML configuration file and resolves all per-site EC public keys.
+func Load(path string) (*Config, error) {
+	var cfg Config
+	if _, err := toml.DecodeFile(path, &cfg); err != nil {
+		return nil, fmt.Errorf("decode config %s: %w", path, err)
+	}
+	if err := cfg.ApplyDefaultsAndValidate(); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// ApplyDefaultsAndValidate normalizes defaults and checks required fields.
+func (c *Config) ApplyDefaultsAndValidate() error {
+	if c.Server.Listen == "" {
+		c.Server.Listen = "127.0.0.1:8091"
+	}
+	if c.Server.PublicURL == "" {
+		return errors.New("server.public_url is required")
+	}
+	c.Server.PublicURL = strings.TrimRight(c.Server.PublicURL, "/")
+	if _, err := url.ParseRequestURI(c.Server.PublicURL); err != nil {
+		return fmt.Errorf("invalid server.public_url: %w", err)
+	}
+	if c.Server.DBPath == "" {
+		c.Server.DBPath = "/var/lib/comments/comments.db"
+	}
+	if c.Server.MagicKeyFile == "" {
+		return errors.New("server.magic_key_file is required")
+	}
+	if c.Server.MaxSkewSec <= 0 {
+		c.Server.MaxSkewSec = 120
+	}
+
+	if c.SMTP.Addr == "" {
+		c.SMTP.Addr = "127.0.0.1:25"
+	}
+	if c.SMTP.From == "" {
+		c.SMTP.From = "comments@ondralinek.cz"
+	}
+
+	if c.RateLimit.GetPerMinute <= 0 {
+		c.RateLimit.GetPerMinute = 60
+	}
+	if c.RateLimit.GetBurst <= 0 {
+		c.RateLimit.GetBurst = 20
+	}
+	if c.RateLimit.PostPer10Min <= 0 {
+		c.RateLimit.PostPer10Min = 5
+	}
+	if c.RateLimit.PostBurst <= 0 {
+		c.RateLimit.PostBurst = 3
+	}
+	if c.RateLimit.VerifyPerMinute <= 0 {
+		c.RateLimit.VerifyPerMinute = 30
+	}
+	if c.RateLimit.VerifyBurst <= 0 {
+		c.RateLimit.VerifyBurst = 10
+	}
+	if c.RateLimit.EmailCooldownPerHr <= 0 {
+		c.RateLimit.EmailCooldownPerHr = 3
+	}
+	if c.RateLimit.EmailCooldownBurst <= 0 {
+		c.RateLimit.EmailCooldownBurst = 2
+	}
+
+	if len(c.Sites) == 0 {
+		return errors.New("at least one [site.<id>] must be configured")
+	}
+
+	for id, site := range c.Sites {
+		site.ID = id
+		if site.Name == "" {
+			site.Name = id
+		}
+		if site.Origin == "" {
+			return fmt.Errorf("site %q: origin is required", id)
+		}
+		site.Origin = strings.TrimRight(site.Origin, "/")
+		u, err := url.ParseRequestURI(site.Origin)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return fmt.Errorf("site %q: invalid origin %q", id, site.Origin)
+		}
+		if site.DefaultLang == "" {
+			site.DefaultLang = "en"
+		}
+		if site.FromEmail == "" {
+			site.FromEmail = c.SMTP.From
+		}
+		if site.MaxTokenAge != "" {
+			dur, err := time.ParseDuration(site.MaxTokenAge)
+			if err != nil {
+				return fmt.Errorf("site %q: invalid max_token_age %q: %w", id, site.MaxTokenAge, err)
+			}
+			site.MaxTokenAgeDur = dur
+		}
+		switch {
+		case site.PubKey != nil:
+			// Already populated (e.g. tests).
+		case site.PublicKeyFile != "":
+			pub, err := ccrypto.LoadPublicKey(site.PublicKeyFile)
+			if err != nil {
+				return fmt.Errorf("site %q: load public_key_file: %w", id, err)
+			}
+			site.PubKey = pub
+		case site.PublicKey != "":
+			pub, err := ccrypto.ParsePublicKeyPEM([]byte(site.PublicKey))
+			if err != nil {
+				return fmt.Errorf("site %q: parse public_key: %w", id, err)
+			}
+			site.PubKey = pub
+		default:
+			return fmt.Errorf("site %q: public_key or public_key_file is required", id)
+		}
+		c.Sites[id] = site
+	}
+	return nil
+}
+
+// FindOrigin returns true if origin matches any registered site.
+func (c *Config) FindOrigin(origin string) bool {
+	origin = strings.TrimRight(origin, "/")
+	for _, s := range c.Sites {
+		if s.Origin == origin {
+			return true
+		}
+	}
+	return false
+}
