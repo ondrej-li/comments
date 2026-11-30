@@ -288,14 +288,15 @@ func (s *Server) handlePostComment(w http.ResponseWriter, r *http.Request) {
 	magicLink := s.cfg.Server.PublicURL + "/v1/verify?token=" + url.QueryEscape(magicTok)
 
 	err = s.mailer.SendMagicLink(r.Context(), mailer.MagicLinkEmail{
-		From:      siteCfg.FromEmail,
-		To:        emailAddr,
-		SiteName:  siteCfg.Name,
-		PostURL:   postURL,
-		Author:    author,
-		Preview:   body,
-		MagicLink: magicLink,
-		Lang:      lang,
+		From:         siteCfg.FromEmail,
+		To:           emailAddr,
+		SiteName:     siteCfg.Name,
+		KickerPrefix: siteCfg.EmailPrefix,
+		PostURL:      postURL,
+		Author:       author,
+		Preview:      body,
+		MagicLink:    magicLink,
+		Lang:         lang,
 	})
 	if err != nil {
 		s.logger.Error("send magic link email failed", "site", siteCfg.ID, "comment_id", commentID, "err", err)

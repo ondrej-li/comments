@@ -10,6 +10,7 @@ import (
 	htmltmpl "html/template"
 	"mime/quotedprintable"
 	"net"
+	"net/mail"
 	"net/smtp"
 	"strings"
 	"time"
@@ -17,14 +18,15 @@ import (
 
 // MagicLinkEmail contains the fields needed to deliver a commenter verification magic link.
 type MagicLinkEmail struct {
-	From      string
-	To        string
-	SiteName  string
-	PostURL   string
-	Author    string
-	Preview   string
-	MagicLink string
-	Lang      string
+	From         string
+	To           string
+	SiteName     string
+	KickerPrefix string
+	PostURL      string
+	Author       string
+	Preview      string
+	MagicLink    string
+	Lang         string
 }
 
 // EscalationEmail is sent to the blog owner when automated moderation escalates a comment.
@@ -147,8 +149,8 @@ func (s *SMTPSender) sendRaw(ctx context.Context, from, to, raw string) error {
 		}
 	}
 
-	cleanFrom := sanitizeHeader(from)
-	cleanTo := sanitizeHeader(to)
+	cleanFrom := envelopeAddr(from)
+	cleanTo := envelopeAddr(to)
 	if err := client.Mail(cleanFrom); err != nil {
 		return fmt.Errorf("smtp MAIL FROM: %w", err)
 	}
@@ -172,15 +174,24 @@ func (s *SMTPSender) sendRaw(ctx context.Context, from, to, raw string) error {
 // which is the one name that is certain to be a fully-qualified domain the
 // receiving MTA is willing to accept.
 func HeloName(from string) string {
-	at := strings.LastIndex(from, "@")
+	addr := envelopeAddr(from)
+	at := strings.LastIndex(addr, "@")
 	if at < 0 {
 		return "localhost"
 	}
-	name := strings.Trim(strings.TrimSpace(from[at+1:]), "[]>")
+	name := strings.Trim(strings.TrimSpace(addr[at+1:]), "[]>")
 	if name == "" {
 		return "localhost"
 	}
 	return name
+}
+
+func envelopeAddr(raw string) string {
+	clean := sanitizeHeader(raw)
+	if parsed, err := mail.ParseAddress(clean); err == nil && parsed.Address != "" {
+		return parsed.Address
+	}
+	return clean
 }
 
 type emailView struct {
@@ -213,6 +224,14 @@ func BuildMagicLinkMessage(msg MagicLinkEmail) (string, error) {
 	var subject, plainText string
 	var view emailView
 
+	kickerPrefix := sanitizeHeader(msg.KickerPrefix)
+	formatKicker := func(label string) string {
+		if kickerPrefix != "" {
+			return kickerPrefix + " // " + label
+		}
+		return label
+	}
+
 	if strings.HasPrefix(strings.ToLower(msg.Lang), "cs") {
 		subject = fmt.Sprintf("Potvrďte svůj komentář na %s", site)
 		plainText = fmt.Sprintf(
@@ -227,7 +246,7 @@ func BuildMagicLinkMessage(msg MagicLinkEmail) (string, error) {
 		view = emailView{
 			Lang:          "cs",
 			SiteName:      site,
-			Kicker:        "UNIT-01 // OVĚŘENÍ KOMENTÁŘE",
+			Kicker:        formatKicker("OVĚŘENÍ KOMENTÁŘE"),
 			Preheader:     "Klikněte na odkaz do 24 hodin pro ověření vašeho komentáře.",
 			Heading:       "Potvrďte svůj komentář",
 			Intro:         fmt.Sprintf("Dobrý den (%s), pro potvrzení e-mailu u vašeho komentáře klikněte na tlačítko níže. Odkaz platí 24 hodin; po ověření a krátké automatické kontrole se komentář během několika minut objeví na stránce.", author),
@@ -254,7 +273,7 @@ func BuildMagicLinkMessage(msg MagicLinkEmail) (string, error) {
 		view = emailView{
 			Lang:          "en",
 			SiteName:      site,
-			Kicker:        "UNIT-01 // COMMENT VERIFICATION",
+			Kicker:        formatKicker("COMMENT VERIFICATION"),
 			Preheader:     "Click within 24 hours to verify your comment.",
 			Heading:       "Confirm your comment",
 			Intro:         fmt.Sprintf("Hello %s — click below to confirm your email address. This link is valid for 24 hours; once verified, your comment will appear on the article within a few minutes after a quick automated check.", author),

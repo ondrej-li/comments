@@ -105,7 +105,8 @@ sudo install -m 0600 -o comments -g comments /dev/null /etc/comments/moderator.e
 ```
 
 Check local Postfix policy on `127.0.0.1:25`:
-- Ensure `comments@ondralinek.cz` is aliased to `admin@ondralinek.cz` (or `me@ondralinek.cz`) in `/etc/postfix/virtual` so replies/bounces stay valid, or set `smtp.from = "me@ondralinek.cz"` in `/etc/comments/sites.toml`.
+- The default sender address is configurable in `/etc/comments/sites.toml` (`[smtp] from = "noreply@ondralinek.cz"`, with optional per-blog `[site.<id>] from_email` overrides).
+- Ensure `noreply@ondralinek.cz` is aliased (or accepted as a valid sender) in `/etc/postfix/virtual` so bounces/SPF/DMARC checks stay clean, or override `[smtp] from` in `/etc/comments/sites.toml`.
 - **The EHLO name must be a fully-qualified domain name.** This box runs Postfix with
   `smtpd_helo_restrictions = reject_non_fqdn_helo_hostname, reject_invalid_helo_hostname`, and it
   applies that at `RCPT TO`. Both `comments-server` and `comments-moderate` send the domain of

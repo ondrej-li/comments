@@ -11,7 +11,7 @@ max_skew_seconds = 120
 
 [smtp]
 addr = "127.0.0.1:25"
-from = "comments@ondralinek.cz"
+from = "noreply@ondralinek.cz"
 # The EHLO name. Empty derives it from the domain of `from`. It must be a
 # fully-qualified domain name: Postfix with reject_non_fqdn_helo_hostname
 # refuses "EHLO localhost" (what a Go SMTP client says by default) at RCPT TO
@@ -46,7 +46,12 @@ name = "AI — Ondra Linek"
 origin = "https://ai.ondralinek.cz"
 public_key_file = "/etc/comments/keys/ai.ec.pub.pem"
 default_lang = "en"
-from_email = "comments@ondralinek.cz"
+# Optional per-blog email header prefix (omit on other blogs for a neutral header):
+email_prefix = "UNIT-01"
+# Optional per-blog sender override (inherits [smtp] from = "noreply@ondralinek.cz" when omitted):
+# from_email = "noreply@ondralinek.cz"
+# Optional per-blog moderation alert recipient (inherits [moderator] notify_email when omitted):
+# notify_email = "me@ondralinek.cz"
 # Optional build-token expiration (e.g. "168h" if site-deploy rebuilds daily/weekly):
 # max_token_age = "168h"
 

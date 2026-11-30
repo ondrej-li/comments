@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"fmt"
+	"net/mail"
 	"net/url"
 	"strings"
 	"time"
@@ -71,6 +72,8 @@ type SiteConfig struct {
 	MaxTokenAge   string `toml:"max_token_age"`
 	DefaultLang   string `toml:"default_lang"`
 	FromEmail     string `toml:"from_email"`
+	NotifyEmail   string `toml:"notify_email"`
+	EmailPrefix   string `toml:"email_prefix"`
 
 	// Populated during Load/Compile.
 	ID              string           `toml:"-"`
@@ -116,13 +119,16 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 		c.SMTP.Addr = "127.0.0.1:25"
 	}
 	if c.SMTP.From == "" {
-		c.SMTP.From = "comments@ondralinek.cz"
+		c.SMTP.From = "noreply@ondralinek.cz"
 	}
 	if c.SMTP.Helo == "" {
 		c.SMTP.Helo = heloFromAddress(c.SMTP.From)
 	}
 	if err := validateHeloName(c.SMTP.Helo); err != nil {
 		return fmt.Errorf("[smtp] helo: %w", err)
+	}
+	if err := validateEmailAddress(c.SMTP.From); err != nil {
+		return fmt.Errorf("[smtp] from: %w", err)
 	}
 
 	if c.RateLimit.GetPerMinute <= 0 {
@@ -165,6 +171,11 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 	if c.Moderator.MaxURLs <= 0 {
 		c.Moderator.MaxURLs = 2
 	}
+	if c.Moderator.NotifyEmail != "" {
+		if err := validateEmailAddress(c.Moderator.NotifyEmail); err != nil {
+			return fmt.Errorf("[moderator] notify_email: %w", err)
+		}
+	}
 
 	if len(c.Sites) == 0 {
 		return errors.New("at least one [site.<id>] must be configured")
@@ -188,6 +199,13 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 		}
 		if site.FromEmail == "" {
 			site.FromEmail = c.SMTP.From
+		} else if err := validateEmailAddress(site.FromEmail); err != nil {
+			return fmt.Errorf("site %q: from_email: %w", id, err)
+		}
+		if site.NotifyEmail == "" {
+			site.NotifyEmail = c.Moderator.NotifyEmail
+		} else if err := validateEmailAddress(site.NotifyEmail); err != nil {
+			return fmt.Errorf("site %q: notify_email: %w", id, err)
 		}
 		if site.MaxTokenAge != "" {
 			dur, err := time.ParseDuration(site.MaxTokenAge)
@@ -233,11 +251,30 @@ func (c *Config) FindOrigin(origin string) bool {
 // heloFromAddress is the domain of a sender address, used as the EHLO name when
 // [smtp] helo is not set.
 func heloFromAddress(addr string) string {
+	if parsed, err := mail.ParseAddress(addr); err == nil && parsed.Address != "" {
+		addr = parsed.Address
+	}
 	at := strings.LastIndex(addr, "@")
 	if at < 0 {
 		return ""
 	}
 	return strings.Trim(strings.TrimSpace(addr[at+1:]), "[]>")
+}
+
+func validateEmailAddress(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.ContainsAny(raw, "\r\n") {
+		return errors.New("invalid email address")
+	}
+	parsed, err := mail.ParseAddress(raw)
+	if err != nil || parsed.Address == "" {
+		return fmt.Errorf("invalid email address %q", raw)
+	}
+	at := strings.LastIndexByte(parsed.Address, '@')
+	if at <= 0 || !strings.Contains(parsed.Address[at+1:], ".") {
+		return fmt.Errorf("email address %q must include a fully-qualified domain", raw)
+	}
+	return nil
 }
 
 // validateHeloName refuses what a strict receiving MTA refuses: net/smtp's

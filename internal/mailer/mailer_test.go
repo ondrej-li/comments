@@ -136,11 +136,87 @@ func TestSendMagicLinkUsesAConfiguredHelo(t *testing.T) {
 }
 
 func TestHeloNameFallsBackToLocalhostOnlyWithoutADomain(t *testing.T) {
-	if got := HeloName("comments@ondralinek.cz"); got != "ondralinek.cz" {
+	if got := HeloName("noreply@ondralinek.cz"); got != "ondralinek.cz" {
 		t.Fatalf("HeloName = %q", got)
+	}
+	if got := HeloName("Ondra Linek <noreply@ondralinek.cz>"); got != "ondralinek.cz" {
+		t.Fatalf("HeloName with display name = %q", got)
 	}
 	if got := HeloName("not-an-address"); got != "localhost" {
 		t.Fatalf("HeloName = %q", got)
+	}
+}
+
+func extractHTMLPart(t *testing.T, raw string) string {
+	t.Helper()
+	msg, err := mail.ReadMessage(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("mail.ReadMessage: %v", err)
+	}
+	_, params, err := mime.ParseMediaType(msg.Header.Get("Content-Type"))
+	if err != nil {
+		t.Fatalf("ParseMediaType: %v", err)
+	}
+	mr := multipart.NewReader(msg.Body, params["boundary"])
+	for {
+		p, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("NextPart: %v", err)
+		}
+		if strings.HasPrefix(p.Header.Get("Content-Type"), "text/html") {
+			b, err := io.ReadAll(p)
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+			return string(b)
+		}
+	}
+	t.Fatal("missing text/html part")
+	return ""
+}
+
+func TestBuildMagicLinkMessageKickerPrefix(t *testing.T) {
+	neutral, err := BuildMagicLinkMessage(MagicLinkEmail{
+		From:      "noreply@ondralinek.cz",
+		To:        "reader@example.com",
+		SiteName:  "KCNA",
+		PostURL:   "https://kcna.ondralinek.cz/p/",
+		Author:    "Reader",
+		Preview:   "Hello",
+		MagicLink: "https://comments.ondralinek.cz/v1/verify?token=1",
+		Lang:      "en",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	neutralHTML := extractHTMLPart(t, neutral)
+	if strings.Contains(neutralHTML, "UNIT-01") {
+		t.Fatalf("neutral magic-link email unexpectedly contains UNIT-01")
+	}
+	if !strings.Contains(neutralHTML, ">COMMENT VERIFICATION<") {
+		t.Fatalf("neutral magic-link email missing default kicker")
+	}
+
+	prefixed, err := BuildMagicLinkMessage(MagicLinkEmail{
+		From:         "noreply@ondralinek.cz",
+		To:           "reader@example.com",
+		SiteName:     "AI — Ondra Linek",
+		KickerPrefix: "UNIT-01",
+		PostURL:      "https://ai.ondralinek.cz/p/",
+		Author:       "Reader",
+		Preview:      "Hello",
+		MagicLink:    "https://comments.ondralinek.cz/v1/verify?token=1",
+		Lang:         "en",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefixedHTML := extractHTMLPart(t, prefixed)
+	if !strings.Contains(prefixedHTML, ">UNIT-01 // COMMENT VERIFICATION<") {
+		t.Fatalf("prefixed magic-link email missing custom kicker")
 	}
 }
 

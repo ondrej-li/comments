@@ -105,13 +105,13 @@ func main() {
 			}
 			logger.Info("auto-approved comment", "site", c.Site, "post", c.Post, "comment_id", c.ID, "confidence", verdict.Confidence)
 
-			if cfg.Moderator.NotifyOnApprove && cfg.Moderator.NotifyEmail != "" {
+			if cfg.Moderator.NotifyOnApprove && siteCfg.NotifyEmail != "" {
 				hideTok, _, err := ccrypto.SignModerationToken("hide", c.ID, c.Site, magicPriv, now)
 				if err == nil {
 					hideLink := cfg.Server.PublicURL + "/v1/moderate?token=" + url.QueryEscape(hideTok)
 					if err := sender.SendPublishedNotice(ctx, mailer.PublishedNoticeEmail{
 						From:     siteCfg.FromEmail,
-						To:       cfg.Moderator.NotifyEmail,
+						To:       siteCfg.NotifyEmail,
 						SiteName: siteCfg.Name,
 						PostURL:  c.PostURL,
 						Author:   c.Author,
@@ -140,13 +140,13 @@ func main() {
 			}
 			logger.Info("escalated comment for owner review", "site", c.Site, "post", c.Post, "comment_id", c.ID, "reason", verdict.Reason)
 
-			if cfg.Moderator.NotifyEmail != "" {
+			if siteCfg.NotifyEmail != "" {
 				approveTok, _, err1 := ccrypto.SignModerationToken("approve", c.ID, c.Site, magicPriv, now)
 				rejectTok, _, err2 := ccrypto.SignModerationToken("reject", c.ID, c.Site, magicPriv, now)
 				if err1 == nil && err2 == nil {
 					err = sender.SendEscalation(ctx, mailer.EscalationEmail{
 						From:        siteCfg.FromEmail,
-						To:          cfg.Moderator.NotifyEmail,
+						To:          siteCfg.NotifyEmail,
 						SiteName:    siteCfg.Name,
 						PostURL:     c.PostURL,
 						Author:      c.Author,
