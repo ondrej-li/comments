@@ -12,6 +12,11 @@ max_skew_seconds = 120
 [smtp]
 addr = "127.0.0.1:25"
 from = "comments@ondralinek.cz"
+# The EHLO name. Empty derives it from the domain of `from`. It must be a
+# fully-qualified domain name: Postfix with reject_non_fqdn_helo_hostname
+# refuses "EHLO localhost" (what a Go SMTP client says by default) at RCPT TO
+# with 504 5.5.2, so the verification email would never be queued.
+# helo = "ondralinek.cz"
 # Optional if relaying via submission port 587:
 # username = ""
 # password = ""

@@ -35,6 +35,10 @@ type SMTPConfig struct {
 	Username string `toml:"username"`
 	Password string `toml:"password"`
 	StartTLS bool   `toml:"starttls"`
+	// Helo is the name sent in EHLO; empty derives it from the From domain. It
+	// must be a fully-qualified domain name: Postfix with
+	// reject_non_fqdn_helo_hostname rejects anything else at RCPT TO.
+	Helo string `toml:"helo"`
 }
 
 type RateLimitConfig struct {
@@ -102,6 +106,12 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 	}
 	if c.SMTP.From == "" {
 		c.SMTP.From = "comments@ondralinek.cz"
+	}
+	if c.SMTP.Helo == "" {
+		c.SMTP.Helo = heloFromAddress(c.SMTP.From)
+	}
+	if err := validateHeloName(c.SMTP.Helo); err != nil {
+		return fmt.Errorf("[smtp] helo: %w", err)
 	}
 
 	if c.RateLimit.GetPerMinute <= 0 {
@@ -191,4 +201,32 @@ func (c *Config) FindOrigin(origin string) bool {
 		}
 	}
 	return false
+}
+
+// heloFromAddress is the domain of a sender address, used as the EHLO name when
+// [smtp] helo is not set.
+func heloFromAddress(addr string) string {
+	at := strings.LastIndex(addr, "@")
+	if at < 0 {
+		return ""
+	}
+	return strings.Trim(strings.TrimSpace(addr[at+1:]), "[]>")
+}
+
+// validateHeloName refuses what a strict receiving MTA refuses: net/smtp's
+// default "localhost" and any other name without a dot.
+func validateHeloName(name string) error {
+	if name == "" {
+		return errors.New("cannot be derived from [smtp] from; set it explicitly")
+	}
+	if strings.ContainsAny(name, " \t\r\n") {
+		return fmt.Errorf("%q must not contain whitespace", name)
+	}
+	if !strings.Contains(name, ".") || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") {
+		return fmt.Errorf("%q must be a fully-qualified domain name, e.g. mail.example.com", name)
+	}
+	if len(name) > 253 {
+		return fmt.Errorf("%q is longer than 253 bytes", name)
+	}
+	return nil
 }

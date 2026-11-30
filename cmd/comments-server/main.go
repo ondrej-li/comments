@@ -49,6 +49,7 @@ func main() {
 		Password: cfg.SMTP.Password,
 		StartTLS: cfg.SMTP.StartTLS,
 		Timeout:  10 * time.Second,
+		Helo:     cfg.SMTP.Helo,
 	}
 
 	srv := server.New(cfg, st, sender, magicPriv, server.Options{Logger: logger})
