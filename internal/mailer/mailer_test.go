@@ -3,7 +3,11 @@ package mailer
 import (
 	"bufio"
 	"context"
+	"io"
+	"mime"
+	"mime/multipart"
 	"net"
+	"net/mail"
 	"strings"
 	"testing"
 	"time"
@@ -93,8 +97,6 @@ func TestSendMagicLinkGreetsWithAFullyQualifiedName(t *testing.T) {
 	}
 	select {
 	case line := <-greeting:
-		// net/smtp's default is "EHLO localhost", which Postfix refuses with
-		// "504 5.5.2 … need fully-qualified hostname" at RCPT TO.
 		if line != "EHLO ondralinek.cz" {
 			t.Fatalf("greeting = %q, want EHLO ondralinek.cz", line)
 		}
@@ -103,7 +105,7 @@ func TestSendMagicLinkGreetsWithAFullyQualifiedName(t *testing.T) {
 	}
 	select {
 	case msg := <-body:
-		if !strings.Contains(msg, "From: comments@ondralinek.cz") || !strings.Contains(msg, "token=abc") {
+		if !strings.Contains(msg, "From: comments@ondralinek.cz") || !strings.Contains(msg, "token=3Dabc") {
 			t.Fatalf("unexpected message:\n%s", msg)
 		}
 	case <-time.After(3 * time.Second):
@@ -139,5 +141,93 @@ func TestHeloNameFallsBackToLocalhostOnlyWithoutADomain(t *testing.T) {
 	}
 	if got := HeloName("not-an-address"); got != "localhost" {
 		t.Fatalf("HeloName = %q", got)
+	}
+}
+
+func TestBuildMagicLinkMessageMultipartAndEscaping(t *testing.T) {
+	raw, err := BuildMagicLinkMessage(MagicLinkEmail{
+		From:      "comments@ondralinek.cz",
+		To:        "ctenar@example.cz",
+		SiteName:  "AI — Ondra Linek",
+		PostURL:   "https://ai.ondralinek.cz/cs/posts/end-of-encryption/",
+		Author:    `Jan <script>alert(1)</script>`,
+		Preview:   `Skvělý text & <b>bold</b>`,
+		MagicLink: "https://comments.ondralinek.cz/v1/verify?token=abc.def",
+		Lang:      "cs",
+	})
+	if err != nil {
+		t.Fatalf("BuildMagicLinkMessage: %v", err)
+	}
+
+	msg, err := mail.ReadMessage(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("mail.ReadMessage: %v", err)
+	}
+	mediaType, params, err := mime.ParseMediaType(msg.Header.Get("Content-Type"))
+	if err != nil || mediaType != "multipart/alternative" {
+		t.Fatalf("expected multipart/alternative, got %q (%v)", mediaType, err)
+	}
+	if !strings.HasPrefix(msg.Header.Get("Subject"), "=?UTF-8?B?") {
+		t.Fatalf("expected RFC 2047 UTF-8 encoded Czech subject, got %q", msg.Header.Get("Subject"))
+	}
+
+	mr := multipart.NewReader(msg.Body, params["boundary"])
+	var plainPart, htmlPart string
+	for {
+		p, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("NextPart: %v", err)
+		}
+		bodyBytes, err := io.ReadAll(p)
+		if err != nil {
+			t.Fatalf("read part: %v", err)
+		}
+		ct := p.Header.Get("Content-Type")
+		if strings.HasPrefix(ct, "text/plain") {
+			plainPart = string(bodyBytes)
+		} else if strings.HasPrefix(ct, "text/html") {
+			htmlPart = string(bodyBytes)
+		}
+	}
+
+	if !strings.Contains(plainPart, "https://comments.ondralinek.cz/v1/verify?token=abc.def") {
+		t.Fatalf("plain text part missing magic link")
+	}
+	for _, want := range []string{
+		`<meta name="color-scheme" content="light dark">`,
+		`<meta name="supported-color-schemes" content="light dark">`,
+		`@media (prefers-color-scheme: dark)`,
+		`Potvrdit komentář`,
+		`&lt;script&gt;alert(1)&lt;/script&gt;`,
+	} {
+		if !strings.Contains(htmlPart, want) {
+			t.Errorf("HTML part missing %q", want)
+		}
+	}
+	if strings.Contains(htmlPart, "<script>alert(1)</script>") {
+		t.Fatalf("HTML part failed to escape untrusted script tag")
+	}
+}
+
+func TestBuildEscalationMessageContainsBothActions(t *testing.T) {
+	raw, err := BuildEscalationMessage(EscalationEmail{
+		From:        "comments@ondralinek.cz",
+		To:          "me@ondralinek.cz",
+		SiteName:    "AI — Ondra Linek",
+		PostURL:     "https://ai.ondralinek.cz/posts/a/",
+		Author:      "Reader",
+		Body:        "Borderline comment",
+		Reason:      "low confidence",
+		ApproveLink: "https://comments.ondralinek.cz/v1/moderate?token=app",
+		RejectLink:  "https://comments.ondralinek.cz/v1/moderate?token=rej",
+	})
+	if err != nil {
+		t.Fatalf("BuildEscalationMessage: %v", err)
+	}
+	if !strings.Contains(raw, "token=3Dapp") || !strings.Contains(raw, "token=3Drej") {
+		t.Fatalf("escalation email missing approve/reject links")
 	}
 }

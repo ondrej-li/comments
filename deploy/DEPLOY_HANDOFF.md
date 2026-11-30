@@ -1,28 +1,43 @@
 # Deployment Handoff — `comments.ondralinek.cz` & `ai.ondralinek.cz`
 
-This document is a self-contained runbook for the **`deploy` account agent** to
-bring up the shared Go/SQLite comments service (`ondrej-li/comments`) and enable
-EC-signed build tokens on `ai.ondralinek.cz` (and any future Hugo blog).
+Self-contained runbook for the **`deploy` account agent** to deploy (or upgrade)
+the shared Go + SQLite comments service (`ondrej-li/comments`), automated
+zero-tool LLM abuse moderation (`comments-moderate.timer`), and build-time
+static comment embedding for `ai.ondralinek.cz` (and any future Hugo blog).
 
-## Architecture summary
+## End-to-end architecture
 
-- **Service:** `comments-server` (pure Go + SQLite via `modernc.org/sqlite`, zero CGO)
-  listening on `127.0.0.1:8091`, exposed at `https://comments.ondralinek.cz/`.
-- **Database:** `/var/lib/comments/comments.db` (SQLite WAL mode, owned by `comments:comments`).
-- **Cryptography:**
-  - Each blog has an **EC P-256** keypair in `/etc/comments/keys/<site>.ec.{key,pub}.pem`.
-  - The **private key** (`0600`, owned by `deploy:deploy`) is used *only* at Hugo build time by `/usr/local/bin/comments-sign` to generate `data/comments_token.json` (gitignored, deleted right after Hugo finishes).
-  - The **public key** (`0644`) is loaded by `comments-server` from `/etc/comments/sites.toml`.
-  - The server has its own **EC P-256 magic-link key** (`/etc/comments/keys/magic.ec.key.pem`, `0600`, owned by `comments:comments`) to sign 24-hour email verification links.
-  - On each article load and comment submission, the browser dynamically computes a fresh HMAC-SHA256 signature (`X-Comments-Timestamp`, `X-Comments-Nonce`, `X-Comments-Signature`) keyed by the EC-signed build token.
-  - `POST /v1/comments` always responds `HTTP 200 OK` (`{"status":"ok"}`); invalid signatures, honeypot hits, bad payloads, or throttled requests are silently dropped without writing to SQLite or sending mail.
-  - Valid submissions store a `pending` row (with only a SHA-256 hash of the email — no plaintext email persisted) and email a 24-hour signed magic link to the commenter. Clicking `/v1/verify?token=...` atomically publishes the comment.
+1. **Submission (`POST /v1/comments`):** Browser signs the submission with a
+   fresh Web Crypto HMAC-SHA256 (timestamp + random nonce + SHA-256 body hash)
+   keyed by the blog's ECDSA P-256 build token. `comments-server` verifies both
+   signatures, honeypot, and rate limits, and **always returns `HTTP 200 OK`**.
+   Valid submissions save a `pending` row (only `SHA-256(email)` is stored—no
+   plaintext email) and send a styled `multipart/alternative` (plain text +
+   light/dark HTML) email with a 24-hour EC-signed verification link.
+2. **Verification (`GET /v1/verify?token=...`):** Clicking the link within 24 h
+   atomically flips the comment from `pending` → `verified` and tells the reader
+   that their comment will appear within a few minutes after an automated check.
+3. **Automated abuse check (`comments-moderate.timer`, every 2 min):** Runs
+   `comments-moderate` using a **zero-tool** DeepSeek JSON classifier (random
+   untrusted-text boundary, deterministic URL pre-filter, fail-closed on low
+   confidence or API error):
+   - High-confidence `approve` → marks `published` (and emails owner a quiet
+     notice with a 7-day signed **Hide** link).
+   - High-confidence `reject` → marks `rejected` (never published).
+   - Borderline / error → marks `escalated` and emails owner signed one-click
+     **Approve** and **Reject** links (`/v1/moderate?token=...`).
+4. **Static embedding (`hugo-build-with-comments`):** Before `hugo --minify`,
+   `comments-sign` writes a fresh EC token (`data/comments_token.json`) and
+   `comments-export` fetches all `published` comments from loopback
+   `http://127.0.0.1:8091/internal/export?site=<id>` into
+   `data/comments_published.json`. Hugo bakes every published comment directly
+   into the static HTML—**zero client-side `GET` requests, works without JS**.
 
 ---
 
 ## Step 1 — DNS
 
-Add DNS records for `comments.ondralinek.cz` (same VPS as `ai.ondralinek.cz`):
+Add DNS records for `comments.ondralinek.cz`:
 
 | Type | Name | Value |
 |---|---|---|
@@ -40,108 +55,92 @@ git clone https://github.com/ondrej-li/comments.git ~/comments
 cd ~/comments
 GOTOOLCHAIN=local go test -count=1 ./...
 mkdir -p bin
-CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/comments-server ./cmd/comments-server
-CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/comments-sign   ./cmd/comments-sign
-CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/comments-keygen ./cmd/comments-keygen
+CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/comments-server   ./cmd/comments-server
+CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/comments-sign     ./cmd/comments-sign
+CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/comments-keygen   ./cmd/comments-keygen
+CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/comments-export   ./cmd/comments-export
+CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/comments-moderate ./cmd/comments-moderate
 
-sudo install -m 0755 -o root -g root bin/comments-server /usr/local/bin/comments-server
-sudo install -m 0755 -o root -g root bin/comments-sign   /usr/local/bin/comments-sign
-sudo install -m 0755 -o root -g root bin/comments-keygen /usr/local/bin/comments-keygen
+sudo install -m 0755 -o root -g root bin/comments-server   /usr/local/bin/comments-server
+sudo install -m 0755 -o root -g root bin/comments-sign     /usr/local/bin/comments-sign
+sudo install -m 0755 -o root -g root bin/comments-keygen   /usr/local/bin/comments-keygen
+sudo install -m 0755 -o root -g root bin/comments-export   /usr/local/bin/comments-export
+sudo install -m 0755 -o root -g root bin/comments-moderate /usr/local/bin/comments-moderate
 sudo install -m 0755 -o root -g root deploy/scripts/hugo-build-with-comments.sh /usr/local/bin/hugo-build-with-comments
 ```
 
-*(Note: if `go` is not installed on the `deploy` account's PATH, `/usr/bin/go` is Go 1.24.4 on this box and `Makefile` sets `CGO_ENABLED=0 GOTOOLCHAIN=local`.)*
+*(Note: if upgrading an existing `comments.db` created before moderation was added, either remove the empty test DB or recreate the table so the new `verified`/`rejected`/`escalated` columns and `CHECK` constraint apply cleanly.)*
 
 ---
 
-## Step 3 — Create service user, directories, and EC P-256 keys
+## Step 3 — Service user, directories, and EC P-256 keys
 
 ```sh
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin comments || true
 sudo install -d -o root -g root -m 0755 /etc/comments /etc/comments/keys /var/www/comments
 
-# 1. Server magic-link EC P-256 keypair (readable ONLY by `comments` user)
+# 1. Server magic-link & owner-moderation EC P-256 keypair (readable ONLY by `comments`)
 sudo /usr/local/bin/comments-keygen -name magic -out /etc/comments/keys
 sudo chown comments:comments /etc/comments/keys/magic.ec.key.pem
 sudo chmod 0600 /etc/comments/keys/magic.ec.key.pem
 sudo chmod 0644 /etc/comments/keys/magic.ec.pub.pem
 
-# 2. Per-blog EC P-256 keypair for `ai` (private key readable ONLY by `deploy` user!)
+# 2. Per-blog EC P-256 keypair for `ai` (private key readable ONLY by `deploy`!)
 sudo /usr/local/bin/comments-keygen -name ai -out /etc/comments/keys
 sudo chown deploy:deploy /etc/comments/keys/ai.ec.key.pem
 sudo chmod 0600 /etc/comments/keys/ai.ec.key.pem
 sudo chmod 0644 /etc/comments/keys/ai.ec.pub.pem
 ```
 
-**Security invariant:** `comments` must NOT be able to read `ai.ec.key.pem`, and `deploy` does not need to read `magic.ec.key.pem`.
-
 ---
 
-## Step 4 — Configure `/etc/comments/sites.toml` and verify local Postfix mail
+## Step 4 — Configure `/etc/comments/sites.toml`, moderator key, and Postfix sender
 
 ```sh
 sudo install -m 0640 -o root -g comments ~/comments/deploy/sites.example.toml /etc/comments/sites.toml
+
+# Provide DEEPSEEK_API_KEY to comments-moderate.service (0600 comments:comments):
+sudo install -m 0600 -o comments -g comments /dev/null /etc/comments/moderator.env
+# Write: DEEPSEEK_API_KEY=<key from /etc/agentbox/env or /etc/vpsagent/config.toml>
 ```
 
-Check local Postfix policy for sending from `comments@ondralinek.cz` over `127.0.0.1:25`:
-- If Postfix allows unauthenticated localhost (`mynetworks = 127.0.0.0/8 [::1]/128`) with `From: comments@ondralinek.cz` and signs outbound mail via Rspamd DKIM, no extra SMTP auth is needed.
-- Ensure `comments@ondralinek.cz` either exists as an alias to `admin@ondralinek.cz` (or `me@ondralinek.cz`) in `/etc/postfix/virtual` so bounces/replies do not fail SPF/DMARC/sender checks — or set `smtp.from = "me@ondralinek.cz"` in `/etc/comments/sites.toml`.
+Check local Postfix policy on `127.0.0.1:25`:
+- Ensure `comments@ondralinek.cz` is aliased to `admin@ondralinek.cz` (or `me@ondralinek.cz`) in `/etc/postfix/virtual` so replies/bounces stay valid, or set `smtp.from = "me@ondralinek.cz"` in `/etc/comments/sites.toml`.
 - **The EHLO name must be a fully-qualified domain name.** This box runs Postfix with
   `smtpd_helo_restrictions = reject_non_fqdn_helo_hostname, reject_invalid_helo_hostname`, and it
-  applies that at `RCPT TO`. A Go SMTP client says `EHLO localhost` unless told otherwise, and
-  Postfix answers `504 5.5.2 <localhost>: Helo command rejected: need fully-qualified hostname` —
-  the comment then never gets its verification email and the failure is silent (the POST still
-  returns 200 by design). `comments-server` sends the domain of `[smtp] from` (`ondralinek.cz`)
-  unless `[smtp] helo` says otherwise. Verify with a real submission before declaring Step 4 done:
-
-  ```sh
-  python3 - <<'PY'
-  import smtplib
-  for name in ("ondralinek.cz", "localhost"):
-      s = smtplib.SMTP("127.0.0.1", 25, timeout=10, local_hostname=name)
-      s.ehlo()
-      s.mail("comments@ondralinek.cz")
-      try:
-          code, text = s.rcpt("admin@ondralinek.cz")
-          print(name, "RCPT", code, text.decode())
-      except smtplib.SMTPRecipientsRefused as refused:
-          code, text = list(refused.recipients.values())[0]
-          print(name, "RCPT refused", code, text.decode())
-      s.rset()
-      s.quit()
-  PY
-  # ondralinek.cz    RCPT 250 2.1.5 Ok
-  # localhost        RCPT refused 504 5.5.2 <localhost>: Helo command rejected: need fully-qualified hostname
-  ```
+  applies that at `RCPT TO`. Both `comments-server` and `comments-moderate` send the domain of
+  `[smtp] from` (`ondralinek.cz`) unless `[smtp] helo` overrides it.
 
 ---
 
-## Step 5 — Install and start the systemd service
+## Step 5 — Install and start systemd units
 
 ```sh
-sudo install -m 0644 -o root -g root ~/comments/deploy/systemd/comments.service /etc/systemd/system/comments.service
+sudo install -m 0644 -o root -g root ~/comments/deploy/systemd/comments.service          /etc/systemd/system/comments.service
+sudo install -m 0644 -o root -g root ~/comments/deploy/systemd/comments-moderate.service /etc/systemd/system/comments-moderate.service
+sudo install -m 0644 -o root -g root ~/comments/deploy/systemd/comments-moderate.timer   /etc/systemd/system/comments-moderate.timer
 sudo systemctl daemon-reload
-sudo systemctl enable --now comments.service
-sudo systemctl status comments.service --no-pager
+sudo systemctl enable --now comments.service comments-moderate.timer
+
 curl -fsS http://127.0.0.1:8091/healthz
-# Expected: {"status":"ok"}
+curl -fsS 'http://127.0.0.1:8091/internal/export?site=ai'
 ```
 
 ---
 
-## Step 6 — Install nginx vhost + TLS for `comments.ondralinek.cz`, and update `ai` CSP
+## Step 6 — Install nginx vhost + TLS and update `ai.ondralinek.cz` CSP
 
 ```sh
-# 1. Bootstrap HTTP vhost for ACME
+# 1. HTTP bootstrap vhost for ACME (skip if TLS cert already exists)
 sudo install -m 0644 -o root -g root ~/comments/deploy/nginx/comments-headers.conf /etc/nginx/snippets/comments-headers.conf
 sudo install -m 0644 -o root -g root ~/comments/deploy/nginx/comments-http.conf /etc/nginx/sites-available/comments
 sudo ln -sfn /etc/nginx/sites-available/comments /etc/nginx/sites-enabled/comments
 sudo nginx -t && sudo systemctl reload nginx
 
-# 2. Issue TLS certificate via webroot
+# 2. Issue TLS cert (skip if already issued)
 sudo certbot certonly --webroot -w /var/www/comments -d comments.ondralinek.cz
 
-# 3. Switch to HTTPS vhost
+# 3. Install HTTPS vhost (blocks /internal/ publicly!)
 sudo install -m 0644 -o root -g root ~/comments/deploy/nginx/comments.conf /etc/nginx/sites-available/comments
 sudo nginx -t && sudo systemctl reload nginx
 
@@ -151,17 +150,16 @@ sudo nginx -t && sudo systemctl reload nginx
 ```
 
 Verify externally:
-
 ```sh
 curl -fsS https://comments.ondralinek.cz/healthz
-curl -sSI https://ai.ondralinek.cz/ | grep -i content-security-policy
+curl -sSI https://comments.ondralinek.cz/internal/export?site=ai | head -1   # must be 404!
 ```
 
 ---
 
-## Step 7 — Update `site-deploy` for `ai` so every Hugo build mints a fresh EC token
+## Step 7 — Wire `site-deploy` for `ai` so approved comments embed statically
 
-In `vps/deploy/sites.toml` (and installed `/etc/site-deploy/sites.toml`), change `[site.ai]` from `build = "hugo"` to `build = "cmd"`:
+In `vps/deploy/sites.toml` (and `/etc/site-deploy/sites.toml`), update `[site.ai]`:
 
 ```toml
 [site.ai]
@@ -173,8 +171,9 @@ command = ["/usr/local/bin/hugo-build-with-comments", "ai", "/etc/comments/keys/
 source = "public"
 webroot = "/var/www/ai"
 url = "https://ai.ondralinek.cz"
-# Optional: rebuild daily to rotate the EC build token automatically
-# max_age = 86400
+# Rebuild every 5 minutes so newly moderated comments embed statically right away
+# (Hugo build takes ~70 ms).
+max_age = 300
 ```
 
 Apply and trigger a deploy:
@@ -185,42 +184,27 @@ sudo systemctl start site-deploy.service
 site-status --site ai
 ```
 
-Confirm the live article HTML now includes `data-comments-token="..."`:
-
-```sh
-curl -fsS https://ai.ondralinek.cz/posts/end-of-encryption/ | grep -o 'data-comments-token="[^"]*"' | head -c 80
-```
-
 ---
 
 ## Step 8 — End-to-end verification
 
-1. Open `https://ai.ondralinek.cz/posts/end-of-encryption/` (and `/cs/posts/end-of-encryption/`).
-2. Confirm DevTools Network shows `GET https://comments.ondralinek.cz/v1/comments?...` returning `200 OK` with `X-Comments-Token`, `X-Comments-Timestamp`, `X-Comments-Nonce`, `X-Comments-Signature`.
-3. Submit a test comment with your email; verify `POST /v1/comments` returns `200 OK` and you receive the verification email with a 24-hour signed magic link.
-4. Click the link; verify the confirmation page appears and reloading the article displays the published comment.
-5. Verify silent drop on invalid `POST`:
+1. Open `https://ai.ondralinek.cz/posts/end-of-encryption/` (and `/cs/posts/end-of-encryption/`): confirm **zero** `GET` calls to `comments.ondralinek.cz` on page load and that the form is visible.
+2. Submit a test comment; verify `POST /v1/comments` returns `200 OK` and you receive the styled HTML + plain-text email (check light & dark rendering in Gmail / Apple Mail).
+3. Click the verification link; verify `/v1/verify` displays *"Thanks—your comment is verified and will appear on the article within a few minutes after an automated check."*
+4. Watch `journalctl -u comments-moderate -n 20` (or trigger `sudo systemctl start comments-moderate.service`), confirm it auto-approves cleanly, and confirm after the next `site-deploy` cycle that the comment is **statically embedded in the page HTML** (`curl -fsS https://ai.ondralinek.cz/posts/end-of-encryption/ | grep '<li class="comment-item"'`).
+5. Confirm an unsigned `POST` returns `HTTP 200 OK` and drops silently without emailing:
    ```sh
    curl -i -X POST https://comments.ondralinek.cz/v1/comments \
      -H 'Content-Type: application/json' \
      -d '{"site":"ai","post":"/posts/end-of-encryption/","author":"Bad","email":"bad@example.com","body":"no sig"}'
-   # Expected: HTTP/2 200 {"status":"ok"} and journalctl shows "dropped POST comment"
    ```
-6. Run `web-launch-check https://ai.ondralinek.cz` and `journalctl -u comments -n 30`.
+6. Run `web-launch-check https://ai.ondralinek.cz`.
 
 ---
 
 ## Onboarding additional blogs (`kcna`, `go-blog`, etc.)
 
-To enable comments on any other Hugo blog `<site>`:
-
-1. Generate keypair:
-   ```sh
-   sudo /usr/local/bin/comments-keygen -name <site> -out /etc/comments/keys
-   sudo chown deploy:deploy /etc/comments/keys/<site>.ec.key.pem
-   sudo chmod 0600 /etc/comments/keys/<site>.ec.key.pem
-   sudo chmod 0644 /etc/comments/keys/<site>.ec.pub.pem
-   ```
-2. Add `[site.<site>]` to `/etc/comments/sites.toml` and `sudo systemctl reload-or-restart comments.service`.
-3. Copy `integration/hugo/comments.html` + `integration/hugo/comments.js` from `ondrej-li/comments` into the blog repo, add `https://comments.ondralinek.cz` to that blog's CSP `connect-src` and `form-action`, and add `data/comments_token.json` to `.gitignore`.
-4. Switch that blog's entry in `/etc/site-deploy/sites.toml` to `build = "cmd"` with `["/usr/local/bin/hugo-build-with-comments", "<site>", "/etc/comments/keys/<site>.ec.key.pem"]`.
+1. Generate keypair: `comments-keygen -name <site> -out /etc/comments/keys` (`deploy:deploy 0600` on `.key.pem`, `0644` on `.pub.pem`).
+2. Add `[site.<site>]` to `/etc/comments/sites.toml` and `sudo systemctl restart comments.service`.
+3. Copy `integration/hugo/comments.html` + `integration/hugo/comments.js` into the blog repo, add `https://comments.ondralinek.cz` to its CSP `connect-src` & `form-action`, and add `data/comments_token.json` + `data/comments_published.json` to `.gitignore`.
+4. Switch that blog's `[site.<site>]` in `/etc/site-deploy/sites.toml` to `build = "cmd"` with `["/usr/local/bin/hugo-build-with-comments", "<site>", "/etc/comments/keys/<site>.ec.key.pem"]` and `max_age = 300`.

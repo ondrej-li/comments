@@ -1,0 +1,19 @@
+[Unit]
+Description=Run zero-tool LLM abuse moderation on email-verified comments
+After=network-online.target comments.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=comments
+Group=comments
+EnvironmentFile=/etc/comments/moderator.env
+ExecStart=/usr/local/bin/comments-moderate -config /etc/comments/sites.toml -limit 20
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+ReadWritePaths=/var/lib/comments
+ReadOnlyPaths=/etc/comments
+MemoryMax=256M
+TimeoutStartSec=120

@@ -37,3 +37,5 @@ jobs:
           CGO_ENABLED=0 go build -trimpath -o bin/comments-server ./cmd/comments-server
           CGO_ENABLED=0 go build -trimpath -o bin/comments-sign ./cmd/comments-sign
           CGO_ENABLED=0 go build -trimpath -o bin/comments-keygen ./cmd/comments-keygen
+          CGO_ENABLED=0 go build -trimpath -o bin/comments-export ./cmd/comments-export
+          CGO_ENABLED=0 go build -trimpath -o bin/comments-moderate ./cmd/comments-moderate

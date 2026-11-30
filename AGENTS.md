@@ -25,7 +25,11 @@ make build  # CGO_ENABLED=0 binaries -> bin/
    store only `SHA-256(lowercase(email))` for rate limiting.
 4. **Magic links must remain strictly single-use and valid for at most 24 hours**,
    verified via the server's ECDSA P-256 key.
-5. **`GET /v1/verify` must always send `Referrer-Policy: no-referrer`** and a
+5. **`GET /v1/verify` and `GET /v1/moderate` must always send `Referrer-Policy: no-referrer`** and a
    strict CSP without `unsafe-inline`.
-6. **Keep `GOTOOLCHAIN=local` compatible with Debian's Go 1.24.x** so the VPS
+6. **Zero tools in moderation:** `internal/moderator` must never expose tools or
+   execute commands from comment text, and must always fail closed to `escalated`.
+7. **Loopback-only internal export:** `GET /internal/export` must reject non-loopback
+   or proxied requests and remain blocked in nginx (`location ^~ /internal/ { return 404; }`).
+8. **Keep `GOTOOLCHAIN=local` compatible with Debian's Go 1.24.x** so the VPS
    build never requires downloading a newer Go toolchain.

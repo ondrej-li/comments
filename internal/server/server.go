@@ -38,7 +38,8 @@ const (
 	maxPostPathLen   = 256
 )
 
-// Server handles all HTTP endpoints for the generic comments service.
+// Server handles HTTP comment ingestion, email verification, and owner moderation actions.
+// Published comments are exported statically into Hugo pages at build time (no dynamic GET endpoint).
 type Server struct {
 	cfg           *config.Config
 	store         *store.Store
@@ -46,7 +47,6 @@ type Server struct {
 	magicPriv     *ecdsa.PrivateKey
 	logger        *slog.Logger
 	now           func() time.Time
-	getLimiter    *ratelimit.Limiter
 	postLimiter   *ratelimit.Limiter
 	verifyLimiter *ratelimit.Limiter
 	emailLimiter  *ratelimit.Limiter
@@ -78,7 +78,6 @@ func New(cfg *config.Config, st *store.Store, m mailer.Sender, magicPriv *ecdsa.
 		magicPriv:     magicPriv,
 		logger:        logger,
 		now:           nowFn,
-		getLimiter:    ratelimit.NewLimiter(cfg.RateLimit.GetPerMinute/60.0, cfg.RateLimit.GetBurst),
 		postLimiter:   ratelimit.NewLimiter(cfg.RateLimit.PostPer10Min/600.0, cfg.RateLimit.PostBurst),
 		verifyLimiter: ratelimit.NewLimiter(cfg.RateLimit.VerifyPerMinute/60.0, cfg.RateLimit.VerifyBurst),
 		emailLimiter:  ratelimit.NewLimiter(cfg.RateLimit.EmailCooldownPerHr/3600.0, cfg.RateLimit.EmailCooldownBurst),
@@ -87,10 +86,11 @@ func New(cfg *config.Config, st *store.Store, m mailer.Sender, magicPriv *ecdsa.
 	}
 
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /internal/export", s.handleInternalExport)
 	s.mux.HandleFunc("OPTIONS /v1/comments", s.handleCommentsOptions)
-	s.mux.HandleFunc("GET /v1/comments", s.handleGetComments)
 	s.mux.HandleFunc("POST /v1/comments", s.handlePostComment)
 	s.mux.HandleFunc("GET /v1/verify", s.handleVerify)
+	s.mux.HandleFunc("GET /v1/moderate", s.handleModerate)
 	s.mux.HandleFunc("GET /v1/verify.css", s.handleVerifyCSS)
 
 	return s
@@ -104,6 +104,57 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+// handleInternalExport serves published comments for build-time static Hugo export.
+// Strictly restricted to direct loopback connections (never proxied through nginx).
+func (s *Server) handleInternalExport(w http.ResponseWriter, r *http.Request) {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() || r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" {
+		http.NotFound(w, r)
+		return
+	}
+	siteID := strings.TrimSpace(r.URL.Query().Get("site"))
+	if _, ok := s.cfg.Sites[siteID]; !ok {
+		http.Error(w, "unknown site", http.StatusNotFound)
+		return
+	}
+	byPost, rev, err := s.store.ExportPublishedBySite(r.Context(), siteID)
+	if err != nil {
+		s.logger.Error("internal export failed", "site", siteID, "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	type item struct {
+		ID          string `json:"id"`
+		Author      string `json:"author"`
+		Body        string `json:"body"`
+		PublishedAt string `json:"published_at"`
+	}
+	posts := make(map[string][]item, len(byPost))
+	for p, list := range byPost {
+		out := make([]item, 0, len(list))
+		for _, c := range list {
+			out = append(out, item{
+				ID:          c.ID,
+				Author:      c.Author,
+				Body:        c.Body,
+				PublishedAt: c.PublishedAt.Format(time.RFC3339),
+			})
+		}
+		posts[p] = out
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"site":         siteID,
+		"generated_at": s.now().UTC().Format(time.RFC3339),
+		"revision":     rev,
+		"posts":        posts,
+	})
+}
+
 func (s *Server) handleCommentsOptions(w http.ResponseWriter, r *http.Request) {
 	origin := r.Header.Get("Origin")
 	if origin != "" && s.cfg.FindOrigin(origin) {
@@ -112,73 +163,6 @@ func (s *Server) handleCommentsOptions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusForbidden)
-}
-
-type publicComment struct {
-	ID          string `json:"id"`
-	Author      string `json:"author"`
-	Body        string `json:"body"`
-	PublishedAt string `json:"published_at"`
-}
-
-func (s *Server) handleGetComments(w http.ResponseWriter, r *http.Request) {
-	now := s.now().UTC()
-	siteID := strings.TrimSpace(r.URL.Query().Get("site"))
-	post := strings.TrimSpace(r.URL.Query().Get("post"))
-
-	siteCfg, ok := s.cfg.Sites[siteID]
-	if !ok {
-		http.Error(w, "unknown site", http.StatusUnauthorized)
-		return
-	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		if strings.TrimRight(origin, "/") != siteCfg.Origin {
-			http.Error(w, "origin not allowed", http.StatusForbidden)
-			return
-		}
-		s.writeCORSHeaders(w, origin)
-	}
-
-	if !isValidPostPath(post) {
-		http.Error(w, "invalid post", http.StatusBadRequest)
-		return
-	}
-
-	ip := s.clientIP(r)
-	if !s.getLimiter.Allow(ip+":"+siteID, now) {
-		w.Header().Set("Retry-After", "10")
-		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
-		return
-	}
-
-	if err := s.verifySignedRequest(r, "GET", siteCfg, post, nil, now); err != nil {
-		s.logger.Info("rejected GET comments", "site", siteID, "ip", ip, "reason", err.Error())
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	items, err := s.store.ListPublished(r.Context(), siteID, post, 200)
-	if err != nil {
-		s.logger.Error("list comments failed", "site", siteID, "err", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-
-	resp := struct {
-		Comments []publicComment `json:"comments"`
-	}{
-		Comments: make([]publicComment, 0, len(items)),
-	}
-	for _, c := range items {
-		resp.Comments = append(resp.Comments, publicComment{
-			ID:          c.ID,
-			Author:      c.Author,
-			Body:        c.Body,
-			PublishedAt: c.PublishedAt.Format(time.RFC3339),
-		})
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, resp)
 }
 
 type postCommentPayload struct {
@@ -202,7 +186,6 @@ func (s *Server) handlePostComment(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 
-	// Always return HTTP 200 OK {"status":"ok"} at the end.
 	defer func() {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	}()
@@ -220,7 +203,6 @@ func (s *Server) handlePostComment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Honeypot check: bots filling hidden fields are silently dropped.
 	if strings.TrimSpace(payload.Website) != "" {
 		s.logger.Info("dropped POST comment", "site", payload.Site, "ip", ip, "reason", "honeypot")
 		return
@@ -290,7 +272,7 @@ func (s *Server) handlePostComment(w http.ResponseWriter, r *http.Request) {
 		Author:    author,
 		EmailHash: emailHash,
 		Body:      body,
-		Status:    "pending",
+		Status:    store.StatusPending,
 		CreatedAt: now,
 	}
 	if err := s.store.CreatePending(r.Context(), c); err != nil {
@@ -324,11 +306,7 @@ func (s *Server) handlePostComment(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	now := s.now().UTC()
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("X-Frame-Options", "DENY")
+	setHTMLSecurityHeaders(w)
 
 	ip := s.clientIP(r)
 	if !s.verifyLimiter.Allow(ip, now) {
@@ -373,41 +351,41 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	published, err := s.store.PublishPending(r.Context(), claims.CommentID, claims.Site, now)
+	verified, err := s.store.VerifyPending(r.Context(), claims.CommentID, claims.Site, now)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.renderVerifyPage(w, http.StatusGone, verifyPageData{
 				Lang:     siteCfg.DefaultLang,
-				Title:    "Already confirmed or expired",
+				Title:    "Already verified or expired",
 				Status:   "INFO // ALREADY PROCESSED",
 				Heading:  "This link has already been used or expired",
-				Message:  "If you already clicked this link, your comment is live on the article.",
+				Message:  "If you already clicked this link, your comment has been queued for automated review.",
 				ReturnTo: siteCfg.Origin,
 				LinkText: siteCfg.Name,
 			})
 			return
 		}
-		s.logger.Error("publish comment failed", "site", claims.Site, "comment_id", claims.CommentID, "err", err)
+		s.logger.Error("verify comment failed", "site", claims.Site, "comment_id", claims.CommentID, "err", err)
 		s.renderVerifyPage(w, http.StatusInternalServerError, verifyPageData{
 			Lang:    siteCfg.DefaultLang,
 			Title:   "Error",
 			Status:  "ERR 500 // INTERNAL",
-			Heading: "Could not publish comment",
-			Message: "An internal error occurred while publishing your comment. Please try again later.",
+			Heading: "Could not verify comment",
+			Message: "An internal error occurred while verifying your comment. Please try again later.",
 		})
 		return
 	}
 
-	s.logger.Info("published comment", "site", published.Site, "post", published.Post, "comment_id", published.ID)
+	s.logger.Info("verified comment queued for moderation", "site", verified.Site, "post", verified.Post, "comment_id", verified.ID)
 
-	returnURL := resolvePostURL(siteCfg.Origin, published.Post, published.PostURL) + "#comments"
-	if strings.HasPrefix(published.Lang, "cs") {
+	returnURL := resolvePostURL(siteCfg.Origin, verified.Post, verified.PostURL) + "#comments"
+	if strings.HasPrefix(verified.Lang, "cs") {
 		s.renderVerifyPage(w, http.StatusOK, verifyPageData{
 			Lang:     "cs",
-			Title:    "Komentář zveřejněn",
-			Status:   "OK // KOMENTÁŘ ZVEŘEJNĚN",
-			Heading:  "Váš komentář je zveřejněn",
-			Message:  "Děkujeme za potvrzení. Komentář je nyní viditelný pod článkem.",
+			Title:    "Komentář ověřen",
+			Status:   "OK // KOMENTÁŘ OVĚŘEN",
+			Heading:  "Komentář je ověřený",
+			Message:  "Děkujeme — váš komentář je ověřený a po rychlé automatické kontrole se během několika minut objeví pod článkem.",
 			ReturnTo: returnURL,
 			LinkText: "Zpět na článek",
 		})
@@ -416,12 +394,117 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 
 	s.renderVerifyPage(w, http.StatusOK, verifyPageData{
 		Lang:     "en",
-		Title:    "Comment published",
-		Status:   "OK // COMMENT PUBLISHED",
-		Heading:  "Your comment is now live",
-		Message:  "Thanks for confirming your email address. Your comment is now visible under the article.",
+		Title:    "Comment verified",
+		Status:   "OK // COMMENT VERIFIED",
+		Heading:  "Comment verified",
+		Message:  "Thanks—your comment is verified and will appear on the article within a few minutes after an automated check.",
 		ReturnTo: returnURL,
 		LinkText: "Return to article",
+	})
+}
+
+// handleModerate processes signed one-click owner moderation actions (approve, reject, hide).
+func (s *Server) handleModerate(w http.ResponseWriter, r *http.Request) {
+	now := s.now().UTC()
+	setHTMLSecurityHeaders(w)
+
+	ip := s.clientIP(r)
+	if !s.verifyLimiter.Allow(ip, now) {
+		w.Header().Set("Retry-After", "30")
+		s.renderVerifyPage(w, http.StatusTooManyRequests, verifyPageData{
+			Lang:    "en",
+			Title:   "Too many requests",
+			Status:  "ERR 429 // THROTTLED",
+			Heading: "Please wait a moment",
+			Message: "Too many moderation requests from your address.",
+		})
+		return
+	}
+
+	rawToken := strings.TrimSpace(r.URL.Query().Get("token"))
+	claims, err := ccrypto.VerifyModerationToken(rawToken, &s.magicPriv.PublicKey, now)
+	if err != nil {
+		s.logger.Info("rejected moderation link", "ip", ip, "reason", err.Error())
+		s.renderVerifyPage(w, http.StatusBadRequest, verifyPageData{
+			Lang:    "en",
+			Title:   "Invalid moderation link",
+			Status:  "ERR // INVALID TOKEN",
+			Heading: "Moderation link expired or invalid",
+			Message: "This moderation link is invalid or older than 7 days.",
+		})
+		return
+	}
+
+	siteCfg, ok := s.cfg.Sites[claims.Site]
+	if !ok {
+		s.renderVerifyPage(w, http.StatusBadRequest, verifyPageData{
+			Lang:    "en",
+			Title:   "Unknown site",
+			Status:  "ERR // UNKNOWN SITE",
+			Heading: "Unknown blog",
+			Message: "This moderation link references an unknown site.",
+		})
+		return
+	}
+
+	var targetStatus, reason, heading, msg string
+	var allowedFrom []string
+	switch claims.Action {
+	case "approve":
+		targetStatus = store.StatusPublished
+		reason = "approved by owner"
+		allowedFrom = []string{store.StatusVerified, store.StatusEscalated, store.StatusRejected}
+		heading = "Comment approved"
+		msg = "The comment is now marked published and will be embedded into the static page on the next build."
+	case "reject":
+		targetStatus = store.StatusRejected
+		reason = "rejected by owner"
+		allowedFrom = []string{store.StatusVerified, store.StatusEscalated}
+		heading = "Comment rejected"
+		msg = "The comment was rejected and will not be published."
+	case "hide":
+		targetStatus = store.StatusRejected
+		reason = "hidden by owner"
+		allowedFrom = []string{store.StatusPublished, store.StatusVerified, store.StatusEscalated}
+		heading = "Comment hidden"
+		msg = "The comment has been removed from publication and will disappear from the static page on the next build."
+	}
+
+	updated, err := s.store.ApplyModeration(r.Context(), claims.CommentID, claims.Site, targetStatus, reason, now, allowedFrom...)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			s.renderVerifyPage(w, http.StatusGone, verifyPageData{
+				Lang:     "en",
+				Title:    "Already processed",
+				Status:   "INFO // ALREADY PROCESSED",
+				Heading:  "No change applied",
+				Message:  "This comment was already processed or no longer exists.",
+				ReturnTo: siteCfg.Origin,
+				LinkText: siteCfg.Name,
+			})
+			return
+		}
+		s.logger.Error("owner moderation failed", "site", claims.Site, "comment_id", claims.CommentID, "err", err)
+		s.renderVerifyPage(w, http.StatusInternalServerError, verifyPageData{
+			Lang:    "en",
+			Title:   "Error",
+			Status:  "ERR 500 // INTERNAL",
+			Heading: "Moderation action failed",
+			Message: "An internal error occurred while updating the comment.",
+		})
+		return
+	}
+
+	s.logger.Info("owner moderation applied", "site", updated.Site, "comment_id", updated.ID, "action", claims.Action, "status", updated.Status)
+	returnURL := resolvePostURL(siteCfg.Origin, updated.Post, updated.PostURL) + "#comments"
+	s.renderVerifyPage(w, http.StatusOK, verifyPageData{
+		Lang:     "en",
+		Title:    heading,
+		Status:   "OK // " + strings.ToUpper(claims.Action),
+		Heading:  heading,
+		Message:  msg,
+		ReturnTo: returnURL,
+		LinkText: "Open article",
 	})
 }
 
@@ -451,7 +534,6 @@ func (s *Server) verifySignedRequest(r *http.Request, method string, siteCfg con
 	if err := ccrypto.VerifyRequest(token, method, siteCfg.ID, post, ts, nonce, body, sig, now, maxSkew); err != nil {
 		return err
 	}
-	// Check replay nonce only after cryptographic validity is proven.
 	if !s.nonces.CheckAndMark(siteCfg.ID+":"+method+":"+nonce, now) {
 		return errors.New("replayed nonce")
 	}
@@ -460,10 +542,18 @@ func (s *Server) verifySignedRequest(r *http.Request, method string, siteCfg con
 
 func (s *Server) writeCORSHeaders(w http.ResponseWriter, origin string) {
 	w.Header().Set("Access-Control-Allow-Origin", origin)
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+headerToken+", "+headerTimestamp+", "+headerNonce+", "+headerSignature)
 	w.Header().Set("Access-Control-Max-Age", "86400")
 	w.Header().Set("Vary", "Origin")
+}
+
+func setHTMLSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
 }
 
 func (s *Server) clientIP(r *http.Request) string {

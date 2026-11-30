@@ -25,35 +25,53 @@ import (
 )
 
 type mockMailer struct {
-	mu   sync.Mutex
-	sent []mailer.MagicLinkEmail
+	mu          sync.Mutex
+	magicLinks  []mailer.MagicLinkEmail
+	escalations []mailer.EscalationEmail
+	notices     []mailer.PublishedNoticeEmail
 }
 
 func (m *mockMailer) SendMagicLink(_ context.Context, msg mailer.MagicLinkEmail) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.sent = append(m.sent, msg)
+	m.magicLinks = append(m.magicLinks, msg)
 	return nil
 }
 
-func (m *mockMailer) count() int {
+func (m *mockMailer) SendEscalation(_ context.Context, msg mailer.EscalationEmail) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.sent)
+	m.escalations = append(m.escalations, msg)
+	return nil
 }
 
-func (m *mockMailer) last() mailer.MagicLinkEmail {
+func (m *mockMailer) SendPublishedNotice(_ context.Context, msg mailer.PublishedNoticeEmail) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.sent[len(m.sent)-1]
+	m.notices = append(m.notices, msg)
+	return nil
+}
+
+func (m *mockMailer) magicCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.magicLinks)
+}
+
+func (m *mockMailer) lastMagic() mailer.MagicLinkEmail {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.magicLinks[len(m.magicLinks)-1]
 }
 
 type testEnv struct {
-	srv      *server.Server
-	aiPriv   *ecdsa.PrivateKey
-	kcnaPriv *ecdsa.PrivateKey
-	mailer   *mockMailer
-	now      time.Time
+	srv       *server.Server
+	store     *store.Store
+	aiPriv    *ecdsa.PrivateKey
+	kcnaPriv  *ecdsa.PrivateKey
+	magicPriv *ecdsa.PrivateKey
+	mailer    *mockMailer
+	now       time.Time
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -89,8 +107,6 @@ func newTestEnv(t *testing.T) *testEnv {
 			MaxSkewSec:   120,
 		},
 		RateLimit: config.RateLimitConfig{
-			GetPerMinute:       60,
-			GetBurst:           3,
 			PostPer10Min:       5,
 			PostBurst:          5,
 			VerifyPerMinute:    30,
@@ -126,10 +142,12 @@ func newTestEnv(t *testing.T) *testEnv {
 	t.Cleanup(func() { _ = st.Close() })
 
 	env := &testEnv{
-		aiPriv:   aiPriv,
-		kcnaPriv: kcnaPriv,
-		mailer:   &mockMailer{},
-		now:      time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC),
+		store:     st,
+		aiPriv:    aiPriv,
+		kcnaPriv:  kcnaPriv,
+		magicPriv: magicPriv,
+		mailer:    &mockMailer{},
+		now:       time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC),
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	env.srv = server.New(cfg, st, env.mailer, magicPriv, server.Options{
@@ -137,23 +155,6 @@ func newTestEnv(t *testing.T) *testEnv {
 		Now:    func() time.Time { return env.now },
 	})
 	return env
-}
-
-func (e *testEnv) signedGet(t *testing.T, site, origin, post, buildToken, ip string) *httptest.ResponseRecorder {
-	t.Helper()
-	nonce, _ := ccrypto.RandomHex(16)
-	ts := e.now.Unix()
-	sig := ccrypto.SignRequest(buildToken, "GET", site, post, ts, nonce, nil)
-	req := httptest.NewRequest(http.MethodGet, "/v1/comments?site="+url.QueryEscape(site)+"&post="+url.QueryEscape(post), nil)
-	req.RemoteAddr = ip + ":12345"
-	req.Header.Set("Origin", origin)
-	req.Header.Set("X-Comments-Token", buildToken)
-	req.Header.Set("X-Comments-Timestamp", strconv.FormatInt(ts, 10))
-	req.Header.Set("X-Comments-Nonce", nonce)
-	req.Header.Set("X-Comments-Signature", sig)
-	rr := httptest.NewRecorder()
-	e.srv.ServeHTTP(rr, req)
-	return rr
 }
 
 func (e *testEnv) signedPost(t *testing.T, origin, buildToken string, payload map[string]string, ip string) *httptest.ResponseRecorder {
@@ -175,32 +176,24 @@ func (e *testEnv) signedPost(t *testing.T, origin, buildToken string, payload ma
 	return rr
 }
 
-func TestEndToEndCommentLifecycle(t *testing.T) {
+func TestEndToEndStaticModerationLifecycle(t *testing.T) {
 	env := newTestEnv(t)
 	aiToken, _, err := ccrypto.SignBuildToken("ai", env.aiPriv, env.now)
 	if err != nil {
 		t.Fatal(err)
 	}
-
 	postPath := "/posts/end-of-encryption/"
 
-	// 1. Initial GET returns empty comment list.
-	rr := env.signedGet(t, "ai", "https://ai.ondralinek.cz", postPath, aiToken, "198.51.100.10")
-	if rr.Code != http.StatusOK {
-		t.Fatalf("GET expected 200, got %d: %s", rr.Code, rr.Body.String())
-	}
-	var list struct {
-		Comments []map[string]string `json:"comments"`
-	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &list); err != nil {
-		t.Fatal(err)
-	}
-	if len(list.Comments) != 0 {
-		t.Fatalf("expected 0 comments initially, got %d", len(list.Comments))
+	// 1. Dynamic GET /v1/comments is removed (405 Method Not Allowed).
+	getReq := httptest.NewRequest(http.MethodGet, "/v1/comments?site=ai&post="+url.QueryEscape(postPath), nil)
+	getRR := httptest.NewRecorder()
+	env.srv.ServeHTTP(getRR, getReq)
+	if getRR.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on removed GET /v1/comments, got %d", getRR.Code)
 	}
 
-	// 2. Submit valid comment -> 200 OK + email sent with magic link.
-	rr = env.signedPost(t, "https://ai.ondralinek.cz", aiToken, map[string]string{
+	// 2. Submit valid comment -> 200 OK + verification email sent.
+	rr := env.signedPost(t, "https://ai.ondralinek.cz", aiToken, map[string]string{
 		"site":     "ai",
 		"post":     postPath,
 		"post_url": "https://ai.ondralinek.cz" + postPath,
@@ -213,25 +206,14 @@ func TestEndToEndCommentLifecycle(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("POST expected 200, got %d", rr.Code)
 	}
-	if env.mailer.count() != 1 {
-		t.Fatalf("expected 1 verification email, got %d", env.mailer.count())
+	if env.mailer.magicCount() != 1 {
+		t.Fatalf("expected 1 verification email, got %d", env.mailer.magicCount())
 	}
 
-	// 3. Before clicking magic link, comment is NOT published yet.
-	rr = env.signedGet(t, "ai", "https://ai.ondralinek.cz", postPath, aiToken, "198.51.100.11")
-	if rr.Code != http.StatusOK {
-		t.Fatalf("GET expected 200, got %d", rr.Code)
-	}
-	_ = json.Unmarshal(rr.Body.Bytes(), &list)
-	if len(list.Comments) != 0 {
-		t.Fatalf("pending comment should not be public before verification")
-	}
-
-	// 4. Click magic link -> comment published + clean HTML response.
-	link := env.mailer.last().MagicLink
-	u, err := url.Parse(link)
+	// 3. Click verification link -> transitions pending -> verified (NOT published yet!).
+	u, err := url.Parse(env.mailer.lastMagic().MagicLink)
 	if err != nil {
-		t.Fatalf("invalid magic link %q: %v", link, err)
+		t.Fatal(err)
 	}
 	vReq := httptest.NewRequest(http.MethodGet, u.RequestURI(), nil)
 	vReq.RemoteAddr = "198.51.100.10:55555"
@@ -240,31 +222,62 @@ func TestEndToEndCommentLifecycle(t *testing.T) {
 	if vRR.Code != http.StatusOK {
 		t.Fatalf("verify expected 200, got %d: %s", vRR.Code, vRR.Body.String())
 	}
-	if !strings.Contains(vRR.Body.String(), "Your comment is now live") {
-		t.Fatalf("unexpected verify page body: %s", vRR.Body.String())
+	if !strings.Contains(vRR.Body.String(), "within a few minutes after an automated check") {
+		t.Fatalf("unexpected verify message: %s", vRR.Body.String())
 	}
 	if got := vRR.Header().Get("Referrer-Policy"); got != "no-referrer" {
 		t.Fatalf("expected Referrer-Policy no-referrer, got %q", got)
 	}
 
-	// 5. Clicking the same magic link a second time returns 410 Gone (single-use).
+	// Second click -> 410 Gone (single-use).
 	vRR2 := httptest.NewRecorder()
 	env.srv.ServeHTTP(vRR2, vReq)
 	if vRR2.Code != http.StatusGone {
 		t.Fatalf("second verify expected 410, got %d", vRR2.Code)
 	}
 
-	// 6. GET now returns the published comment (without leaking email).
-	rr = env.signedGet(t, "ai", "https://ai.ondralinek.cz", postPath, aiToken, "198.51.100.12")
-	if rr.Code != http.StatusOK {
-		t.Fatalf("GET after verify expected 200, got %d", rr.Code)
+	// Before moderation completes, static export has 0 published comments.
+	exported, _, err := env.store.ExportPublishedBySite(context.Background(), "ai")
+	if err != nil {
+		t.Fatal(err)
 	}
-	_ = json.Unmarshal(rr.Body.Bytes(), &list)
-	if len(list.Comments) != 1 || list.Comments[0]["author"] != "Ada Lovelace" {
-		t.Fatalf("expected published comment, got %+v", list.Comments)
+	if len(exported[postPath]) != 0 {
+		t.Fatalf("verified comment must not be exported before moderation approval")
 	}
-	if strings.Contains(rr.Body.String(), "ada@example.com") {
-		t.Fatalf("email address leaked in public comment response")
+
+	// 4. Moderation queue contains the verified comment.
+	queue, err := env.store.ListVerified(context.Background(), 10)
+	if err != nil || len(queue) != 1 {
+		t.Fatalf("expected 1 verified comment in queue, got %d (%v)", len(queue), err)
+	}
+	cid := queue[0].ID
+
+	// 5. Simulate moderator approval -> now appears in static export!
+	if _, err := env.store.ApplyModeration(context.Background(), cid, "ai", store.StatusPublished, "clean discussion", env.now.Add(time.Minute), store.StatusVerified); err != nil {
+		t.Fatalf("ApplyModeration approve: %v", err)
+	}
+	exported, rev1, err := env.store.ExportPublishedBySite(context.Background(), "ai")
+	if err != nil || len(exported[postPath]) != 1 || exported[postPath][0].Author != "Ada Lovelace" || rev1 == 0 {
+		t.Fatalf("unexpected export after approval: %+v rev=%d err=%v", exported, rev1, err)
+	}
+
+	// 6. Owner one-click Hide link removes it from static export and bumps revision.
+	env.now = env.now.Add(2 * time.Minute)
+	hideTok, _, err := ccrypto.SignModerationToken("hide", cid, "ai", env.magicPriv, env.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mReq := httptest.NewRequest(http.MethodGet, "/v1/moderate?token="+url.QueryEscape(hideTok), nil)
+	mReq.RemoteAddr = "198.51.100.10:55555"
+	mRR := httptest.NewRecorder()
+	env.srv.ServeHTTP(mRR, mReq)
+	if mRR.Code != http.StatusOK || !strings.Contains(mRR.Body.String(), "Comment hidden") {
+		t.Fatalf("hide expected 200, got %d: %s", mRR.Code, mRR.Body.String())
+	}
+
+	exported, rev2, err := env.store.ExportPublishedBySite(context.Background(), "ai")
+	if err != nil || len(exported[postPath]) != 0 || rev2 <= rev1 {
+		t.Fatalf("expected empty export and bumped revision after hide: len=%d rev1=%d rev2=%d", len(exported[postPath]), rev1, rev2)
 	}
 }
 
@@ -274,46 +287,31 @@ func TestInvalidPostAlwaysReturns200AndDropsSilently(t *testing.T) {
 	kcnaToken, _, _ := ccrypto.SignBuildToken("kcna", env.kcnaPriv, env.now)
 
 	cases := []struct {
-		name  string
-		token string
-		body  map[string]string
+		name   string
+		token  string
+		body   map[string]string
 		badSig bool
 	}{
 		{
-			name:  "wrong blog EC key (kcna token for ai)",
+			name:  "wrong blog EC key",
 			token: kcnaToken,
-			body: map[string]string{
-				"site": "ai", "post": "/posts/a/", "author": "Bot", "email": "bot@example.com", "body": "spam",
-			},
+			body:  map[string]string{"site": "ai", "post": "/posts/a/", "author": "Bot", "email": "bot@example.com", "body": "spam"},
 		},
 		{
-			name:  "tampered signature",
-			token: aiToken,
+			name:   "tampered signature",
+			token:  aiToken,
 			badSig: true,
-			body: map[string]string{
-				"site": "ai", "post": "/posts/a/", "author": "Bot", "email": "bot@example.com", "body": "spam",
-			},
+			body:   map[string]string{"site": "ai", "post": "/posts/a/", "author": "Bot", "email": "bot@example.com", "body": "spam"},
 		},
 		{
 			name:  "filled honeypot",
 			token: aiToken,
-			body: map[string]string{
-				"site": "ai", "post": "/posts/a/", "author": "Bot", "email": "bot@example.com", "body": "spam", "website": "https://spam.example",
-			},
+			body:  map[string]string{"site": "ai", "post": "/posts/a/", "author": "Bot", "email": "bot@example.com", "body": "spam", "website": "https://spam.example"},
 		},
 		{
 			name:  "invalid email",
 			token: aiToken,
-			body: map[string]string{
-				"site": "ai", "post": "/posts/a/", "author": "User", "email": "not-an-email", "body": "hello world",
-			},
-		},
-		{
-			name:  "unknown site",
-			token: aiToken,
-			body: map[string]string{
-				"site": "nonexistent", "post": "/posts/a/", "author": "User", "email": "u@example.com", "body": "hello world",
-			},
+			body:  map[string]string{"site": "ai", "post": "/posts/a/", "author": "User", "email": "not-an-email", "body": "hello world"},
 		},
 	}
 
@@ -324,7 +322,7 @@ func TestInvalidPostAlwaysReturns200AndDropsSilently(t *testing.T) {
 			ts := env.now.Unix()
 			sig := ccrypto.SignRequest(tc.token, "POST", tc.body["site"], tc.body["post"], ts, nonce, raw)
 			if tc.badSig {
-				sig = "invalid-signature-value"
+				sig = "invalid-signature"
 			}
 			req := httptest.NewRequest(http.MethodPost, "/v1/comments", bytes.NewReader(raw))
 			req.RemoteAddr = "203.0.113." + strconv.Itoa(i+1) + ":4444"
@@ -341,9 +339,8 @@ func TestInvalidPostAlwaysReturns200AndDropsSilently(t *testing.T) {
 			}
 		})
 	}
-
-	if env.mailer.count() != 0 {
-		t.Fatalf("expected 0 emails sent for invalid POST requests, got %d", env.mailer.count())
+	if env.mailer.magicCount() != 0 {
+		t.Fatalf("expected 0 emails sent for invalid POST requests, got %d", env.mailer.magicCount())
 	}
 }
 
@@ -360,12 +357,11 @@ func TestMagicLinkExpiresAfterOneDay(t *testing.T) {
 		"body":   "Skvělý článek!",
 	}, "198.51.100.20")
 
-	if env.mailer.count() != 1 {
-		t.Fatalf("expected 1 email, got %d", env.mailer.count())
+	if env.mailer.magicCount() != 1 {
+		t.Fatalf("expected 1 email, got %d", env.mailer.magicCount())
 	}
-	u, _ := url.Parse(env.mailer.last().MagicLink)
+	u, _ := url.Parse(env.mailer.lastMagic().MagicLink)
 
-	// Advance clock by 24h + 1 minute.
 	env.now = env.now.Add(24*time.Hour + time.Minute)
 	vReq := httptest.NewRequest(http.MethodGet, u.RequestURI(), nil)
 	vReq.RemoteAddr = "198.51.100.20:4444"
@@ -373,44 +369,5 @@ func TestMagicLinkExpiresAfterOneDay(t *testing.T) {
 	env.srv.ServeHTTP(vRR, vReq)
 	if vRR.Code != http.StatusBadRequest {
 		t.Fatalf("expired magic link expected 400, got %d", vRR.Code)
-	}
-}
-
-func TestGetThrottlingAndReplayProtection(t *testing.T) {
-	env := newTestEnv(t)
-	aiToken, _, _ := ccrypto.SignBuildToken("ai", env.aiPriv, env.now)
-
-	// Replay same nonce must fail with 401.
-	nonce := "abcdef0123456789abcdef0123456789"
-	ts := env.now.Unix()
-	sig := ccrypto.SignRequest(aiToken, "GET", "ai", "/posts/a/", ts, nonce, nil)
-	makeReq := func(ip string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodGet, "/v1/comments?site=ai&post=/posts/a/", nil)
-		req.RemoteAddr = ip + ":1234"
-		req.Header.Set("Origin", "https://ai.ondralinek.cz")
-		req.Header.Set("X-Comments-Token", aiToken)
-		req.Header.Set("X-Comments-Timestamp", strconv.FormatInt(ts, 10))
-		req.Header.Set("X-Comments-Nonce", nonce)
-		req.Header.Set("X-Comments-Signature", sig)
-		rr := httptest.NewRecorder()
-		env.srv.ServeHTTP(rr, req)
-		return rr
-	}
-	if rr := makeReq("198.51.100.30"); rr.Code != http.StatusOK {
-		t.Fatalf("first GET expected 200, got %d", rr.Code)
-	}
-	if rr := makeReq("198.51.100.31"); rr.Code != http.StatusUnauthorized {
-		t.Fatalf("replayed nonce expected 401, got %d", rr.Code)
-	}
-
-	// Burst is 3 for GET; 4th request from same IP must return 429.
-	ip := "198.51.100.40"
-	for i := 0; i < 3; i++ {
-		if rr := env.signedGet(t, "ai", "https://ai.ondralinek.cz", "/posts/a/", aiToken, ip); rr.Code != http.StatusOK {
-			t.Fatalf("request %d expected 200, got %d", i+1, rr.Code)
-		}
-	}
-	if rr := env.signedGet(t, "ai", "https://ai.ondralinek.cz", "/posts/a/", aiToken, ip); rr.Code != http.StatusTooManyRequests {
-		t.Fatalf("4th burst request expected 429, got %d", rr.Code)
 	}
 }

@@ -5,11 +5,20 @@
     {{- $token = . -}}
   {{- end -}}
 {{- end -}}
-{{- if and $cfg.enabled $token -}}
+{{- $comments := slice -}}
+{{- with site.Data.comments_published -}}
+  {{- with .posts -}}
+    {{- with index . $.RelPermalink -}}
+      {{- $comments = . -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if and $cfg.enabled (or $token (gt (len $comments) 0)) -}}
 <section
   class="comments"
   id="comments"
   aria-labelledby="comments-heading"
+  {{- if $token }}
   data-comments
   data-comments-endpoint="{{ $cfg.endpoint }}"
   data-comments-site="{{ $cfg.site }}"
@@ -17,21 +26,35 @@
   data-comments-url="{{ .Permalink }}"
   data-comments-lang="{{ site.Language.Lang }}"
   data-comments-token="{{ $token }}"
-  data-msg-loading="{{ i18n "comments_loading" }}"
-  data-msg-empty="{{ i18n "comments_empty" }}"
-  data-msg-error="{{ i18n "comments_load_error" }}"
   data-msg-sending="{{ i18n "comments_sending" }}"
   data-msg-sent="{{ i18n "comments_sent" }}"
   data-msg-submit-error="{{ i18n "comments_submit_error" }}"
+  {{- end }}
 >
   <header class="comments-header">
     <p class="kicker mono">{{ i18n "comments_kicker" }}</p>
-    <h2 id="comments-heading">{{ i18n "comments_heading" }}</h2>
+    <h2 id="comments-heading">{{ i18n "comments_heading" }}{{ if gt (len $comments) 0 }} <span class="mono comments-count">({{ len $comments }})</span>{{ end }}</h2>
   </header>
 
-  <p class="comments-status mono" role="status" aria-live="polite" data-comment-list-status>{{ i18n "comments_loading" }}</p>
-  <ol class="comment-list" data-comment-list hidden></ol>
+  {{- if gt (len $comments) 0 }}
+  <ol class="comment-list">
+    {{- range $comments }}
+    <li class="comment-item" id="comment-{{ .id }}">
+      <article>
+        <header class="comment-meta">
+          <strong class="comment-author">{{ .author }}</strong>
+          <time class="comment-date mono" datetime="{{ .published_at }}">{{ time.AsTime .published_at | time.Format "2006-01-02 15:04 UTC" }}</time>
+        </header>
+        <p class="comment-body">{{ .body }}</p>
+      </article>
+    </li>
+    {{- end }}
+  </ol>
+  {{- else }}
+  <p class="comments-status mono">{{ i18n "comments_empty" }}</p>
+  {{- end }}
 
+  {{- if $token }}
   <form class="comment-form" method="post" action="{{ $cfg.endpoint }}/v1/comments" aria-labelledby="comment-form-heading" data-comment-form>
     <h3 id="comment-form-heading">{{ i18n "comments_form_heading" }}</h3>
 
@@ -106,5 +129,6 @@
       <p class="field-hint">{{ i18n "comments_noscript" }}</p>
     </noscript>
   </form>
+  {{- end }}
 </section>
 {{- end -}}

@@ -24,6 +24,9 @@ const (
 	// MagicLinkMaxAge is the strict 24-hour validity window for comment verification links.
 	MagicLinkMaxAge = 24 * time.Hour
 
+	// ModerationLinkMaxAge is the 7-day validity window for owner approve/reject/hide links.
+	ModerationLinkMaxAge = 7 * 24 * time.Hour
+
 	p256CoordSize = 32
 	p256SigSize   = 64
 )
@@ -47,6 +50,18 @@ type BuildTokenClaims struct {
 // MagicTokenClaims represents the payload inside a 24-hour email verification link.
 type MagicTokenClaims struct {
 	Version   int    `json:"v"`
+	CommentID string `json:"cid"`
+	Site      string `json:"site"`
+	Issued    int64  `json:"iat"`
+	Expires   int64  `json:"exp"`
+	Nonce     string `json:"nonce"`
+}
+
+// ModerationTokenClaims represents a signed owner action link (approve, reject, or hide).
+type ModerationTokenClaims struct {
+	Version   int    `json:"v"`
+	Purpose   string `json:"p"`
+	Action    string `json:"act"`
 	CommentID string `json:"cid"`
 	Site      string `json:"site"`
 	Issued    int64  `json:"iat"`
@@ -218,6 +233,52 @@ func VerifyMagicToken(token string, pub *ecdsa.PublicKey, now time.Time) (MagicT
 		return claims, ErrTimestampSkew
 	}
 	if nowUnix > claims.Expires || nowUnix-claims.Issued > int64(MagicLinkMaxAge.Seconds()) {
+		return claims, ErrExpiredToken
+	}
+	return claims, nil
+}
+
+// SignModerationToken signs an owner approve/reject/hide action link valid for 7 days.
+func SignModerationToken(action, commentID, site string, priv *ecdsa.PrivateKey, now time.Time) (string, ModerationTokenClaims, error) {
+	if action != "approve" && action != "reject" && action != "hide" {
+		return "", ModerationTokenClaims{}, errors.New("invalid moderation action")
+	}
+	nonce, err := RandomHex(16)
+	if err != nil {
+		return "", ModerationTokenClaims{}, err
+	}
+	iat := now.UTC().Unix()
+	claims := ModerationTokenClaims{
+		Version:   1,
+		Purpose:   "mod",
+		Action:    action,
+		CommentID: commentID,
+		Site:      site,
+		Issued:    iat,
+		Expires:   iat + int64(ModerationLinkMaxAge.Seconds()),
+		Nonce:     nonce,
+	}
+	tok, err := signCompact(claims, priv)
+	return tok, claims, err
+}
+
+// VerifyModerationToken verifies an owner moderation token and its 7-day validity window.
+func VerifyModerationToken(token string, pub *ecdsa.PublicKey, now time.Time) (ModerationTokenClaims, error) {
+	var claims ModerationTokenClaims
+	if err := verifyCompact(token, pub, &claims); err != nil {
+		return claims, err
+	}
+	if claims.Version != 1 || claims.Purpose != "mod" || claims.CommentID == "" || claims.Site == "" {
+		return claims, ErrInvalidToken
+	}
+	if claims.Action != "approve" && claims.Action != "reject" && claims.Action != "hide" {
+		return claims, ErrInvalidToken
+	}
+	nowUnix := now.UTC().Unix()
+	if claims.Issued > nowUnix+60 {
+		return claims, ErrTimestampSkew
+	}
+	if nowUnix > claims.Expires || nowUnix-claims.Issued > int64(ModerationLinkMaxAge.Seconds()) {
 		return claims, ErrExpiredToken
 	}
 	return claims, nil

@@ -1,16 +1,21 @@
 package mailer
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"fmt"
+	htmltmpl "html/template"
+	"mime/quotedprintable"
 	"net"
 	"net/smtp"
 	"strings"
 	"time"
 )
 
-// MagicLinkEmail contains the fields needed to deliver a verification magic link.
+// MagicLinkEmail contains the fields needed to deliver a commenter verification magic link.
 type MagicLinkEmail struct {
 	From      string
 	To        string
@@ -22,12 +27,39 @@ type MagicLinkEmail struct {
 	Lang      string
 }
 
+// EscalationEmail is sent to the blog owner when automated moderation escalates a comment.
+type EscalationEmail struct {
+	From        string
+	To          string
+	SiteName    string
+	PostURL     string
+	Author      string
+	Body        string
+	Reason      string
+	ApproveLink string
+	RejectLink  string
+}
+
+// PublishedNoticeEmail notifies the blog owner of an auto-approved comment with a one-click hide link.
+type PublishedNoticeEmail struct {
+	From     string
+	To       string
+	SiteName string
+	PostURL  string
+	Author   string
+	Body     string
+	Reason   string
+	HideLink string
+}
+
 // Sender abstracts email delivery for production SMTP and tests.
 type Sender interface {
 	SendMagicLink(ctx context.Context, msg MagicLinkEmail) error
+	SendEscalation(ctx context.Context, msg EscalationEmail) error
+	SendPublishedNotice(ctx context.Context, msg PublishedNoticeEmail) error
 }
 
-// SMTPSender delivers plain-text UTF-8 verification emails through local Postfix or an SMTP relay.
+// SMTPSender delivers multipart/alternative (plain text + light/dark themed HTML) emails via SMTP.
 type SMTPSender struct {
 	Addr     string
 	Username string
@@ -42,6 +74,30 @@ type SMTPSender struct {
 }
 
 func (s *SMTPSender) SendMagicLink(ctx context.Context, msg MagicLinkEmail) error {
+	raw, err := BuildMagicLinkMessage(msg)
+	if err != nil {
+		return err
+	}
+	return s.sendRaw(ctx, msg.From, msg.To, raw)
+}
+
+func (s *SMTPSender) SendEscalation(ctx context.Context, msg EscalationEmail) error {
+	raw, err := BuildEscalationMessage(msg)
+	if err != nil {
+		return err
+	}
+	return s.sendRaw(ctx, msg.From, msg.To, raw)
+}
+
+func (s *SMTPSender) SendPublishedNotice(ctx context.Context, msg PublishedNoticeEmail) error {
+	raw, err := BuildPublishedNoticeMessage(msg)
+	if err != nil {
+		return err
+	}
+	return s.sendRaw(ctx, msg.From, msg.To, raw)
+}
+
+func (s *SMTPSender) sendRaw(ctx context.Context, from, to, raw string) error {
 	timeout := s.Timeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -73,7 +129,7 @@ func (s *SMTPSender) SendMagicLink(ctx context.Context, msg MagicLinkEmail) erro
 
 	helo := s.Helo
 	if helo == "" {
-		helo = HeloName(msg.From)
+		helo = HeloName(from)
 	}
 	if err := client.Hello(helo); err != nil {
 		return fmt.Errorf("smtp EHLO %s: %w", helo, err)
@@ -91,20 +147,18 @@ func (s *SMTPSender) SendMagicLink(ctx context.Context, msg MagicLinkEmail) erro
 		}
 	}
 
-	from := sanitizeHeader(msg.From)
-	to := sanitizeHeader(msg.To)
-	if err := client.Mail(from); err != nil {
+	cleanFrom := sanitizeHeader(from)
+	cleanTo := sanitizeHeader(to)
+	if err := client.Mail(cleanFrom); err != nil {
 		return fmt.Errorf("smtp MAIL FROM: %w", err)
 	}
-	if err := client.Rcpt(to); err != nil {
+	if err := client.Rcpt(cleanTo); err != nil {
 		return fmt.Errorf("smtp RCPT TO: %w", err)
 	}
 	w, err := client.Data()
 	if err != nil {
 		return fmt.Errorf("smtp DATA: %w", err)
 	}
-
-	raw := BuildMessage(msg)
 	if _, err := w.Write([]byte(raw)); err != nil {
 		return fmt.Errorf("smtp write body: %w", err)
 	}
@@ -112,54 +166,6 @@ func (s *SMTPSender) SendMagicLink(ctx context.Context, msg MagicLinkEmail) erro
 		return fmt.Errorf("smtp close data: %w", err)
 	}
 	return client.Quit()
-}
-
-// BuildMessage formats a clean RFC 5322 UTF-8 plain-text verification email in EN or CS.
-func BuildMessage(msg MagicLinkEmail) string {
-	from := sanitizeHeader(msg.From)
-	to := sanitizeHeader(msg.To)
-	site := sanitizeHeader(msg.SiteName)
-	preview := truncateRunes(strings.TrimSpace(msg.Preview), 240)
-
-	var subject, body string
-	if strings.HasPrefix(strings.ToLower(msg.Lang), "cs") {
-		subject = fmt.Sprintf("Potvrďte svůj komentář na %s", site)
-		body = fmt.Sprintf(
-			"Dobrý den (%s),\n\n"+
-				"pro zveřejnění vašeho komentáře pod článkem %s klikněte prosím na následující odkaz (platnost 24 hodin):\n\n"+
-				"%s\n\n"+
-				"Náhled komentáře:\n> %s\n\n"+
-				"Pokud jste tento komentář neposílali, tento e-mail jednoduše ignorujte — nic se nezveřejní.\n",
-			sanitizeHeader(msg.Author),
-			sanitizeHeader(msg.PostURL),
-			sanitizeHeader(msg.MagicLink),
-			strings.ReplaceAll(preview, "\n", "\n> "),
-		)
-	} else {
-		subject = fmt.Sprintf("Confirm your comment on %s", site)
-		body = fmt.Sprintf(
-			"Hello %s,\n\n"+
-				"To publish your comment on %s, click the verification link below (valid for 24 hours):\n\n"+
-				"%s\n\n"+
-				"Comment preview:\n> %s\n\n"+
-				"If you did not submit this comment, simply ignore this email — nothing will be published.\n",
-			sanitizeHeader(msg.Author),
-			sanitizeHeader(msg.PostURL),
-			sanitizeHeader(msg.MagicLink),
-			strings.ReplaceAll(preview, "\n", "\n> "),
-		)
-	}
-
-	headers := []string{
-		"From: " + from,
-		"To: " + to,
-		"Subject: " + encodeHeaderUTF8(subject),
-		"Date: " + time.Now().UTC().Format(time.RFC1123Z),
-		"MIME-Version: 1.0",
-		"Content-Type: text/plain; charset=UTF-8",
-		"Auto-Submitted: auto-generated",
-	}
-	return strings.Join(headers, "\r\n") + "\r\n\r\n" + body
 }
 
 // HeloName is the EHLO name for a sender address: the domain of the From header,
@@ -177,6 +183,359 @@ func HeloName(from string) string {
 	return name
 }
 
+type emailView struct {
+	Lang           string
+	SiteName       string
+	Kicker         string
+	Preheader      string
+	Heading        string
+	Intro          string
+	MetaLabel      string
+	MetaValue      string
+	QuoteLabel     string
+	QuoteText      string
+	PrimaryLabel   string
+	PrimaryURL     string
+	SecondaryLabel string
+	SecondaryURL   string
+	FallbackLabel  string
+	FooterNote     string
+}
+
+// BuildMagicLinkMessage formats a multipart/alternative (plain text + themed HTML) verification email.
+func BuildMagicLinkMessage(msg MagicLinkEmail) (string, error) {
+	site := sanitizeHeader(msg.SiteName)
+	author := sanitizeHeader(msg.Author)
+	postURL := sanitizeHeader(msg.PostURL)
+	magicLink := sanitizeHeader(msg.MagicLink)
+	preview := truncateRunes(strings.TrimSpace(msg.Preview), 320)
+
+	var subject, plainText string
+	var view emailView
+
+	if strings.HasPrefix(strings.ToLower(msg.Lang), "cs") {
+		subject = fmt.Sprintf("Potvrďte svůj komentář na %s", site)
+		plainText = fmt.Sprintf(
+			"Dobrý den (%s),\n\n"+
+				"pro potvrzení vašeho komentáře pod článkem %s klikněte prosím na následující odkaz (platnost 24 hodin):\n\n"+
+				"%s\n\n"+
+				"Po ověření a rychlé automatické kontrole se komentář během několika minut objeví pod článkem.\n\n"+
+				"Náhled komentáře:\n> %s\n\n"+
+				"Pokud jste tento komentář neposílali, tento e-mail jednoduše ignorujte — nic se nezveřejní.\n",
+			author, postURL, magicLink, strings.ReplaceAll(preview, "\n", "\n> "),
+		)
+		view = emailView{
+			Lang:          "cs",
+			SiteName:      site,
+			Kicker:        "UNIT-01 // OVĚŘENÍ KOMENTÁŘE",
+			Preheader:     "Klikněte na odkaz do 24 hodin pro ověření vašeho komentáře.",
+			Heading:       "Potvrďte svůj komentář",
+			Intro:         fmt.Sprintf("Dobrý den (%s), pro potvrzení e-mailu u vašeho komentáře klikněte na tlačítko níže. Odkaz platí 24 hodin; po ověření a krátké automatické kontrole se komentář během několika minut objeví na stránce.", author),
+			MetaLabel:     "Článek",
+			MetaValue:     postURL,
+			QuoteLabel:    "Náhled komentáře",
+			QuoteText:     preview,
+			PrimaryLabel:  "Potvrdit komentář",
+			PrimaryURL:    magicLink,
+			FallbackLabel: "Pokud tlačítko nefunguje, vložte tento odkaz do prohlížeče:",
+			FooterNote:    "Pokud jste tento komentář neposílali, tento e-mail ignorujte — nic se nezveřejní.",
+		}
+	} else {
+		subject = fmt.Sprintf("Confirm your comment on %s", site)
+		plainText = fmt.Sprintf(
+			"Hello %s,\n\n"+
+				"To verify your comment on %s, click the link below (valid for 24 hours):\n\n"+
+				"%s\n\n"+
+				"Once verified, your comment will appear on the article within a few minutes after a quick automated check.\n\n"+
+				"Comment preview:\n> %s\n\n"+
+				"If you did not submit this comment, simply ignore this email — nothing will be published.\n",
+			author, postURL, magicLink, strings.ReplaceAll(preview, "\n", "\n> "),
+		)
+		view = emailView{
+			Lang:          "en",
+			SiteName:      site,
+			Kicker:        "UNIT-01 // COMMENT VERIFICATION",
+			Preheader:     "Click within 24 hours to verify your comment.",
+			Heading:       "Confirm your comment",
+			Intro:         fmt.Sprintf("Hello %s — click below to confirm your email address. This link is valid for 24 hours; once verified, your comment will appear on the article within a few minutes after a quick automated check.", author),
+			MetaLabel:     "Article",
+			MetaValue:     postURL,
+			QuoteLabel:    "Comment preview",
+			QuoteText:     preview,
+			PrimaryLabel:  "Verify comment",
+			PrimaryURL:    magicLink,
+			FallbackLabel: "If the button does not work, copy and paste this link into your browser:",
+			FooterNote:    "If you did not submit this comment, simply ignore this email — nothing will be published.",
+		}
+	}
+
+	return buildMultipart(msg.From, msg.To, subject, plainText, view)
+}
+
+// BuildEscalationMessage formats an owner review email with one-click Approve and Reject links.
+func BuildEscalationMessage(msg EscalationEmail) (string, error) {
+	site := sanitizeHeader(msg.SiteName)
+	author := sanitizeHeader(msg.Author)
+	postURL := sanitizeHeader(msg.PostURL)
+	body := truncateRunes(strings.TrimSpace(msg.Body), 1200)
+	reason := sanitizeHeader(msg.Reason)
+
+	subject := fmt.Sprintf("[Moderation needed] Comment on %s", site)
+	plainText := fmt.Sprintf(
+		"A verified comment on %s requires your review.\n\n"+
+			"Article: %s\n"+
+			"Author:  %s\n"+
+			"Reason:  %s\n\n"+
+			"Comment:\n> %s\n\n"+
+			"Approve & publish (valid 7 days):\n%s\n\n"+
+			"Reject:\n%s\n",
+		site, postURL, author, reason,
+		strings.ReplaceAll(body, "\n", "\n> "),
+		sanitizeHeader(msg.ApproveLink),
+		sanitizeHeader(msg.RejectLink),
+	)
+	view := emailView{
+		Lang:           "en",
+		SiteName:       site,
+		Kicker:         "MODERATION // ESCALATED FOR REVIEW",
+		Preheader:      fmt.Sprintf("Comment by %s on %s needs review.", author, site),
+		Heading:        "Comment waiting for review",
+		Intro:          fmt.Sprintf("Author: %s. Automated check escalated this comment (%s).", author, reason),
+		MetaLabel:      "Article",
+		MetaValue:      postURL,
+		QuoteLabel:     "Submitted comment",
+		QuoteText:      body,
+		PrimaryLabel:   "Approve & publish",
+		PrimaryURL:     sanitizeHeader(msg.ApproveLink),
+		SecondaryLabel: "Reject comment",
+		SecondaryURL:   sanitizeHeader(msg.RejectLink),
+		FallbackLabel:  "Approve link:",
+		FooterNote:     "Action links are cryptographically signed and valid for 7 days.",
+	}
+	return buildMultipart(msg.From, msg.To, subject, plainText, view)
+}
+
+// BuildPublishedNoticeMessage formats a quiet owner notice for an auto-approved comment with a Hide link.
+func BuildPublishedNoticeMessage(msg PublishedNoticeEmail) (string, error) {
+	site := sanitizeHeader(msg.SiteName)
+	author := sanitizeHeader(msg.Author)
+	postURL := sanitizeHeader(msg.PostURL)
+	body := truncateRunes(strings.TrimSpace(msg.Body), 1200)
+	reason := sanitizeHeader(msg.Reason)
+
+	subject := fmt.Sprintf("[Comment published] %s on %s", author, site)
+	plainText := fmt.Sprintf(
+		"A verified comment was approved by automated moderation and queued for static publish.\n\n"+
+			"Article: %s\n"+
+			"Author:  %s\n"+
+			"Check:   %s\n\n"+
+			"Comment:\n> %s\n\n"+
+			"Hide / remove comment (valid 7 days):\n%s\n",
+		postURL, author, reason,
+		strings.ReplaceAll(body, "\n", "\n> "),
+		sanitizeHeader(msg.HideLink),
+	)
+	view := emailView{
+		Lang:          "en",
+		SiteName:      site,
+		Kicker:        "MODERATION // AUTO-APPROVED",
+		Preheader:     fmt.Sprintf("New published comment by %s on %s.", author, site),
+		Heading:       "New comment approved",
+		Intro:         fmt.Sprintf("Author: %s. Automated check: %s. It will appear on the static page on the next rebuild.", author, reason),
+		MetaLabel:     "Article",
+		MetaValue:     postURL,
+		QuoteLabel:    "Published comment",
+		QuoteText:     body,
+		PrimaryLabel:  "Hide / remove comment",
+		PrimaryURL:    sanitizeHeader(msg.HideLink),
+		FallbackLabel: "Direct hide link (valid 7 days):",
+		FooterNote:    "No action is needed if the comment looks fine.",
+	}
+	return buildMultipart(msg.From, msg.To, subject, plainText, view)
+}
+
+func buildMultipart(from, to, subject, plainText string, view emailView) (string, error) {
+	var htmlBuf bytes.Buffer
+	if err := emailHTMLTmpl.Execute(&htmlBuf, view); err != nil {
+		return "", fmt.Errorf("render email html: %w", err)
+	}
+
+	bBytes := make([]byte, 12)
+	_, _ = rand.Read(bBytes)
+	boundary := "alt-" + hex.EncodeToString(bBytes)
+
+	plainQP := encodeQP(plainText)
+	htmlQP := encodeQP(htmlBuf.String())
+
+	headers := []string{
+		"From: " + sanitizeHeader(from),
+		"To: " + sanitizeHeader(to),
+		"Subject: " + encodeHeaderUTF8(sanitizeHeader(subject)),
+		"Date: " + time.Now().UTC().Format(time.RFC1123Z),
+		"MIME-Version: 1.0",
+		"Auto-Submitted: auto-generated",
+		`Content-Type: multipart/alternative; boundary="` + boundary + `"`,
+	}
+
+	var out strings.Builder
+	out.WriteString(strings.Join(headers, "\r\n"))
+	out.WriteString("\r\n\r\n")
+
+	out.WriteString("--" + boundary + "\r\n")
+	out.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
+	out.WriteString("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
+	out.WriteString(plainQP)
+	out.WriteString("\r\n--" + boundary + "\r\n")
+	out.WriteString("Content-Type: text/html; charset=UTF-8\r\n")
+	out.WriteString("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
+	out.WriteString(htmlQP)
+	out.WriteString("\r\n--" + boundary + "--\r\n")
+
+	return out.String(), nil
+}
+
+func encodeQP(s string) string {
+	var buf bytes.Buffer
+	w := quotedprintable.NewWriter(&buf)
+	_, _ = w.Write([]byte(s))
+	_ = w.Close()
+	return buf.String()
+}
+
+// Gmail-safe, light/dark-adaptive HTML email template:
+// - Uses table layout + inline light-mode hex fallbacks (works even where <style> is stripped).
+// - Declares color-scheme & supported-color-schemes meta + CSS for Apple Mail, iOS Mail, Outlook, Fastmail, Gmail.
+// - Uses clean class selectors with !important inside @media (prefers-color-scheme: dark) with zero CSS vars.
+var emailHTMLTmpl = htmltmpl.Must(htmltmpl.New("email").Parse(`<!DOCTYPE html>
+<html lang="{{ .Lang }}" xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <meta name="supported-color-schemes" content="light dark">
+  <title>{{ .Heading }}</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      supported-color-schemes: light dark;
+    }
+    body {
+      margin: 0;
+      padding: 0;
+      -webkit-text-size-adjust: 100%;
+      -ms-text-size-adjust: 100%;
+    }
+    @media (prefers-color-scheme: dark) {
+      .em-body, .em-outer {
+        background-color: #090b0f !important;
+        color: #edf1f7 !important;
+      }
+      .em-card {
+        background-color: #10141c !important;
+        border-color: #465368 !important;
+      }
+      .em-accent-bar {
+        background-color: #5ce1e6 !important;
+      }
+      .em-kicker {
+        color: #5ce1e6 !important;
+      }
+      .em-heading {
+        color: #edf1f7 !important;
+      }
+      .em-text {
+        color: #adb8c8 !important;
+      }
+      .em-muted {
+        color: #8b98ab !important;
+      }
+      .em-quote {
+        background-color: #151b26 !important;
+        border-color: #5ce1e6 !important;
+        color: #edf1f7 !important;
+      }
+      .em-divider {
+        border-color: #263042 !important;
+      }
+      .em-btn {
+        background-color: #5ce1e6 !important;
+        color: #071619 !important;
+        border-color: #5ce1e6 !important;
+      }
+      .em-btn-secondary {
+        background-color: #151b26 !important;
+        color: #edf1f7 !important;
+        border-color: #465368 !important;
+      }
+      .em-link {
+        color: #5ce1e6 !important;
+      }
+    }
+  </style>
+</head>
+<body class="em-body" style="margin:0;padding:0;background-color:#f3f6fa;color:#111827;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+  <div style="display:none;max-height:0;overflow:hidden;opacity:0;font-size:1px;line-height:1px;color:transparent;">{{ .Preheader }}</div>
+  <table role="presentation" class="em-outer" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background-color:#f3f6fa;">
+    <tr>
+      <td align="center" style="padding:28px 16px;">
+        <table role="presentation" class="em-card" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:560px;width:100%;background-color:#ffffff;border:1px solid #d5dde8;border-radius:10px;overflow:hidden;">
+          <tr>
+            <td class="em-accent-bar" style="height:4px;line-height:4px;font-size:4px;background-color:#0e7490;">&nbsp;</td>
+          </tr>
+          <tr>
+            <td style="padding:28px 28px 24px 28px;">
+              <p class="em-kicker" style="margin:0 0 10px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;font-weight:600;letter-spacing:0.08em;color:#0e7490;text-transform:uppercase;">{{ .Kicker }}</p>
+              <h1 class="em-heading" style="margin:0 0 14px 0;font-size:22px;line-height:1.25;font-weight:700;color:#111827;">{{ .Heading }}</h1>
+              <p class="em-text" style="margin:0 0 18px 0;font-size:15px;line-height:1.6;color:#334155;">{{ .Intro }}</p>
+
+              <p class="em-muted" style="margin:0 0 4px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;letter-spacing:0.06em;text-transform:uppercase;color:#64748b;">{{ .MetaLabel }}</p>
+              <p style="margin:0 0 18px 0;font-size:14px;line-height:1.5;word-break:break-all;">
+                <a class="em-link" href="{{ .MetaValue }}" style="color:#0e7490;text-decoration:underline;">{{ .MetaValue }}</a>
+              </p>
+
+              <p class="em-muted" style="margin:0 0 6px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;letter-spacing:0.06em;text-transform:uppercase;color:#64748b;">{{ .QuoteLabel }}</p>
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 22px 0;">
+                <tr>
+                  <td class="em-quote" style="padding:12px 16px;background-color:#f8fafc;border-left:3px solid #0e7490;border-radius:0 6px 6px 0;font-size:14px;line-height:1.6;color:#1e293b;white-space:pre-wrap;word-break:break-word;">{{ .QuoteText }}</td>
+                </tr>
+              </table>
+
+              <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 20px 0;">
+                <tr>
+                  <td style="padding-right:10px;padding-bottom:8px;">
+                    <a class="em-btn" href="{{ .PrimaryURL }}" style="display:inline-block;padding:12px 22px;background-color:#0e7490;color:#ffffff;border:1px solid #0e7490;border-radius:6px;font-size:15px;font-weight:600;text-decoration:none;line-height:1.2;">{{ .PrimaryLabel }}</a>
+                  </td>
+                  {{- if .SecondaryURL }}
+                  <td style="padding-bottom:8px;">
+                    <a class="em-btn-secondary" href="{{ .SecondaryURL }}" style="display:inline-block;padding:12px 18px;background-color:#f1f5f9;color:#111827;border:1px solid #cbd5e1;border-radius:6px;font-size:15px;font-weight:600;text-decoration:none;line-height:1.2;">{{ .SecondaryLabel }}</a>
+                  </td>
+                  {{- end }}
+                </tr>
+              </table>
+
+              <p class="em-muted" style="margin:0 0 6px 0;font-size:12px;line-height:1.5;color:#64748b;">{{ .FallbackLabel }}</p>
+              <p style="margin:0 0 20px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;word-break:break-all;">
+                <a class="em-link" href="{{ .PrimaryURL }}" style="color:#0e7490;text-decoration:underline;">{{ .PrimaryURL }}</a>
+              </p>
+
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td class="em-divider" style="border-top:1px solid #e2e8f0;padding-top:16px;">
+                    <p class="em-muted" style="margin:0 0 4px 0;font-size:12px;line-height:1.5;color:#64748b;">{{ .FooterNote }}</p>
+                    <p class="em-muted" style="margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:#64748b;">{{ .SiteName }}</p>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
+`))
+
 func sanitizeHeader(s string) string {
 	s = strings.ReplaceAll(s, "\r", "")
 	s = strings.ReplaceAll(s, "\n", "")
@@ -186,7 +545,6 @@ func sanitizeHeader(s string) string {
 func encodeHeaderUTF8(s string) string {
 	for _, r := range s {
 		if r > 127 {
-			// RFC 2047 UTF-8 Base64 encoding for Czech diacritics in Subject.
 			return "=?UTF-8?B?" + encodeBase64(s) + "?="
 		}
 	}

@@ -12,12 +12,23 @@ import (
 	ccrypto "github.com/ondrej-li/comments/internal/crypto"
 )
 
-// Config holds the full runtime configuration for comments-server.
+// Config holds the full runtime configuration for comments-server and comments-moderate.
 type Config struct {
 	Server    ServerConfig          `toml:"server"`
 	SMTP      SMTPConfig            `toml:"smtp"`
 	RateLimit RateLimitConfig       `toml:"ratelimit"`
+	Moderator ModeratorConfig       `toml:"moderator"`
 	Sites     map[string]SiteConfig `toml:"site"`
+}
+
+type ModeratorConfig struct {
+	APIURL          string  `toml:"api_url"`
+	APIKeyEnv       string  `toml:"api_key_env"`
+	Model           string  `toml:"model"`
+	MinConfidence   float64 `toml:"min_confidence"`
+	MaxURLs         int     `toml:"max_urls"`
+	NotifyEmail     string  `toml:"notify_email"`
+	NotifyOnApprove bool    `toml:"notify_on_approve"`
 }
 
 type ServerConfig struct {
@@ -137,6 +148,22 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 	}
 	if c.RateLimit.EmailCooldownBurst <= 0 {
 		c.RateLimit.EmailCooldownBurst = 2
+	}
+
+	if c.Moderator.APIURL == "" {
+		c.Moderator.APIURL = "https://api.deepseek.com/chat/completions"
+	}
+	if c.Moderator.APIKeyEnv == "" {
+		c.Moderator.APIKeyEnv = "DEEPSEEK_API_KEY"
+	}
+	if c.Moderator.Model == "" {
+		c.Moderator.Model = "deepseek-chat"
+	}
+	if c.Moderator.MinConfidence <= 0 || c.Moderator.MinConfidence > 1 {
+		c.Moderator.MinConfidence = 0.85
+	}
+	if c.Moderator.MaxURLs <= 0 {
+		c.Moderator.MaxURLs = 2
 	}
 
 	if len(c.Sites) == 0 {
