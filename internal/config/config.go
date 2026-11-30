@@ -65,15 +65,17 @@ type RateLimitConfig struct {
 }
 
 type SiteConfig struct {
-	Name          string `toml:"name"`
-	Origin        string `toml:"origin"`
-	PublicKey     string `toml:"public_key"`
-	PublicKeyFile string `toml:"public_key_file"`
-	MaxTokenAge   string `toml:"max_token_age"`
-	DefaultLang   string `toml:"default_lang"`
-	FromEmail     string `toml:"from_email"`
-	NotifyEmail   string `toml:"notify_email"`
-	EmailPrefix   string `toml:"email_prefix"`
+	Name           string `toml:"name"`
+	Origin         string `toml:"origin"`
+	PublicKey      string `toml:"public_key"`
+	PublicKeyFile  string `toml:"public_key_file"`
+	MaxTokenAge    string `toml:"max_token_age"`
+	DefaultLang    string `toml:"default_lang"`
+	FromEmail      string `toml:"from_email"`
+	NotifyEmail    string `toml:"notify_email"`
+	EmailPrefix    string `toml:"email_prefix"`
+	EmailTheme     string `toml:"email_theme"`
+	ModerationNote string `toml:"moderation_note"`
 
 	// Populated during Load/Compile.
 	ID              string           `toml:"-"`
@@ -214,6 +216,15 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 			}
 			site.MaxTokenAgeDur = dur
 		}
+		switch strings.ToLower(strings.TrimSpace(site.EmailTheme)) {
+		case "", "default":
+			site.EmailTheme = ""
+		case "dprk", "juche":
+			site.EmailTheme = "dprk"
+		default:
+			return fmt.Errorf("site %q: unsupported email_theme %q (expected default or dprk)", id, site.EmailTheme)
+		}
+		site.ModerationNote = strings.TrimSpace(site.ModerationNote)
 		switch {
 		case site.PubKey != nil:
 			// Already populated (e.g. tests).

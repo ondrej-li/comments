@@ -80,6 +80,7 @@ func main() {
 
 		verdict, err := classifier.Classify(ctx, moderator.Input{
 			SiteName: siteCfg.Name,
+			SiteNote: siteCfg.ModerationNote,
 			PostPath: c.Post,
 			Lang:     c.Lang,
 			Author:   c.Author,

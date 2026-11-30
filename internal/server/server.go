@@ -292,6 +292,7 @@ func (s *Server) handlePostComment(w http.ResponseWriter, r *http.Request) {
 		To:           emailAddr,
 		SiteName:     siteCfg.Name,
 		KickerPrefix: siteCfg.EmailPrefix,
+		Theme:        siteCfg.EmailTheme,
 		PostURL:      postURL,
 		Author:       author,
 		Preview:      body,
@@ -355,6 +356,19 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	verified, err := s.store.VerifyPending(r.Context(), claims.CommentID, claims.Site, now)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
+			if siteCfg.EmailTheme == "dprk" {
+				s.renderVerifyPage(w, http.StatusGone, verifyPageData{
+					Theme:    "dprk",
+					Lang:     "cs",
+					Title:    "Odkaz již byl použit nebo vypršel",
+					Status:   "★ UPOZORNĚNÍ // JIŽ ZPRACOVÁNO",
+					Heading:  "Tento ověřovací odkaz již byl použit nebo vypršel",
+					Message:  "Pokud jste na odkaz již klikli, váš soudružský příspěvek byl zařazen k prověrce. Čest práci!",
+					ReturnTo: siteCfg.Origin,
+					LinkText: siteCfg.Name,
+				})
+				return
+			}
 			s.renderVerifyPage(w, http.StatusGone, verifyPageData{
 				Lang:     siteCfg.DefaultLang,
 				Title:    "Already verified or expired",
@@ -368,6 +382,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		}
 		s.logger.Error("verify comment failed", "site", claims.Site, "comment_id", claims.CommentID, "err", err)
 		s.renderVerifyPage(w, http.StatusInternalServerError, verifyPageData{
+			Theme:   siteCfg.EmailTheme,
 			Lang:    siteCfg.DefaultLang,
 			Title:   "Error",
 			Status:  "ERR 500 // INTERNAL",
@@ -380,6 +395,19 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	s.logger.Info("verified comment queued for moderation", "site", verified.Site, "post", verified.Post, "comment_id", verified.ID)
 
 	returnURL := resolvePostURL(siteCfg.Origin, verified.Post, verified.PostURL) + "#comments"
+	if siteCfg.EmailTheme == "dprk" {
+		s.renderVerifyPage(w, http.StatusOK, verifyPageData{
+			Theme:    "dprk",
+			Lang:     "cs",
+			Title:    "Příspěvek soudruha ověřen",
+			Status:   "★ PROVĚŘENO // ČEST PRÁCI",
+			Heading:  "Čest práci, soudruhu!",
+			Message:  "Váš soudružský příspěvek byl ověřen a po rychlé ideově-bezpečnostní prověrce se během několika minut objeví pod zprávou. Džuče je věčné!",
+			ReturnTo: returnURL,
+			LinkText: "★ Zpět ke zprávě",
+		})
+		return
+	}
 	if strings.HasPrefix(verified.Lang, "cs") {
 		s.renderVerifyPage(w, http.StatusOK, verifyPageData{
 			Lang:     "cs",
@@ -709,6 +737,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 type verifyPageData struct {
+	Theme    string
 	Lang     string
 	Title    string
 	Status   string
@@ -723,11 +752,14 @@ var verifyTmpl = template.Must(template.New("verify").Parse(`<!DOCTYPE html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="{{ if eq .Theme "dprk" }}light dark{{ else }}dark{{ end }}">
   <title>{{ .Title }}</title>
   <link rel="stylesheet" href="/v1/verify.css">
 </head>
-<body>
+<body{{ if eq .Theme "dprk" }} class="theme-dprk"{{ end }}>
+  {{- if eq .Theme "dprk" }}
+  <div class="flagbar" aria-hidden="true"></div>
+  {{- end }}
   <main class="card">
     <p class="status">{{ .Status }}</p>
     <h1>{{ .Heading }}</h1>
@@ -749,6 +781,14 @@ h1{margin:0;font-size:1.5rem;line-height:1.2}
 .actions{margin:.5rem 0 0}
 .btn{display:inline-flex;align-items:center;min-block-size:2.75rem;padding:.55rem 1.1rem;background:#5ce1e6;color:#071619;border-radius:.375rem;text-decoration:none;font-weight:600}
 .btn:focus-visible{outline:2px solid #5ce1e6;outline-offset:3px}
+body.theme-dprk{color-scheme:light dark;grid-template-rows:auto 1fr;padding:0;background:#faf7f2;color:#14161a}
+body.theme-dprk .flagbar{inline-size:100%;block-size:11px;background:linear-gradient(to bottom,#0b4b8f 0 2px,#fff 2px 3.5px,#d81f2a 3.5px 7.5px,#fff 7.5px 9px,#0b4b8f 9px 11px)}
+body.theme-dprk .card{margin:1.5rem;background:#fff;border:1px solid #e4ded3;border-top:3px solid #d81f2a;border-radius:4px}
+body.theme-dprk .status{color:#d81f2a;font-weight:700}
+body.theme-dprk .msg{color:#33383f}
+body.theme-dprk .btn{background:#d81f2a;color:#fff;border-radius:4px}
+body.theme-dprk .btn:focus-visible{outline-color:#0b4b8f}
+@media (prefers-color-scheme:dark){body.theme-dprk{background:#12141a;color:#f0eeea}body.theme-dprk .card{background:#181b22;border-color:#2b303a;border-top-color:#ef3a45}body.theme-dprk .status{color:#ef3a45}body.theme-dprk .msg{color:#cfd3da}body.theme-dprk .btn{background:#ef3a45;color:#fff}}
 @media (forced-colors:active){.card,.btn{border:1px solid CanvasText}}
 `
 

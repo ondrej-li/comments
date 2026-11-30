@@ -127,6 +127,7 @@ func newTestEnv(t *testing.T) *testEnv {
 				Origin:      "https://kcna.ondralinek.cz",
 				PubKey:      kcnaPub,
 				DefaultLang: "cs",
+				EmailTheme:  "dprk",
 				FromEmail:   "comments@ondralinek.cz",
 			},
 		},
@@ -369,5 +370,51 @@ func TestMagicLinkExpiresAfterOneDay(t *testing.T) {
 	env.srv.ServeHTTP(vRR, vReq)
 	if vRR.Code != http.StatusBadRequest {
 		t.Fatalf("expired magic link expected 400, got %d", vRR.Code)
+	}
+}
+
+func TestKCNADPRKMagicLinkAndVerifyPage(t *testing.T) {
+	env := newTestEnv(t)
+	kcnaToken, _, _ := ccrypto.SignBuildToken("kcna", env.kcnaPriv, env.now)
+
+	rr := env.signedPost(t, "https://kcna.ondralinek.cz", kcnaToken, map[string]string{
+		"site":     "kcna",
+		"post":     "/2026/11/vedeni-vrchniho-vudce-v-umornem-vedru.html",
+		"post_url": "https://kcna.ondralinek.cz/2026/11/vedeni-vrchniho-vudce-v-umornem-vedru.html",
+		"lang":     "cs",
+		"author":   "Soudruh Novák",
+		"email":    "novak@example.cz",
+		"body":     "Čest práci! Džuče je věčné!",
+	}, "198.51.100.55")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rr.Code)
+	}
+	if env.mailer.magicCount() != 1 {
+		t.Fatalf("expected 1 email, got %d", env.mailer.magicCount())
+	}
+	sent := env.mailer.lastMagic()
+	if sent.Theme != "dprk" {
+		t.Fatalf("expected Theme=dprk, got %q", sent.Theme)
+	}
+
+	u, _ := url.Parse(sent.MagicLink)
+	vReq := httptest.NewRequest(http.MethodGet, u.RequestURI(), nil)
+	vReq.RemoteAddr = "198.51.100.55:4444"
+	vRR := httptest.NewRecorder()
+	env.srv.ServeHTTP(vRR, vReq)
+	if vRR.Code != http.StatusOK {
+		t.Fatalf("expected 200 on verify, got %d", vRR.Code)
+	}
+	if got := vRR.Header().Get("Referrer-Policy"); got != "no-referrer" {
+		t.Fatalf("Referrer-Policy = %q, want no-referrer", got)
+	}
+	if strings.Contains(vRR.Header().Get("Content-Security-Policy"), "unsafe-inline") {
+		t.Fatalf("CSP must not contain unsafe-inline: %q", vRR.Header().Get("Content-Security-Policy"))
+	}
+	html := vRR.Body.String()
+	for _, want := range []string{`class="theme-dprk"`, `Čest práci, soudruhu!`, `Džuče je věčné!`, `class="flagbar"`} {
+		if !strings.Contains(html, want) {
+			t.Errorf("verify page missing %q:\n%s", want, html)
+		}
 	}
 }

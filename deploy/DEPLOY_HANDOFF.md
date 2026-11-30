@@ -228,7 +228,43 @@ above.
 
 ---
 
-## Onboarding additional blogs (`kcna`, `go-blog`, etc.)
+## Onboarding `kcna.ondralinek.cz` (with DPRK email theme)
+
+1. Rebuild and install updated `comments-server` and `comments-moderate` binaries (for `email_theme = "dprk"` and `moderation_note`):
+   ```sh
+   cd ~/comments && git pull --ff-only
+   GOTOOLCHAIN=local go test -count=1 ./...
+   CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/comments-server   ./cmd/comments-server
+   CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/comments-moderate ./cmd/comments-moderate
+   sudo install -m 0755 -o root -g root bin/comments-server   /usr/local/bin/comments-server
+   sudo install -m 0755 -o root -g root bin/comments-moderate /usr/local/bin/comments-moderate
+   ```
+2. Generate the `kcna` EC P-256 keypair:
+   ```sh
+   sudo /usr/local/bin/comments-keygen -name kcna -out /etc/comments/keys
+   sudo chown deploy:deploy /etc/comments/keys/kcna.ec.key.pem
+   sudo chmod 0600 /etc/comments/keys/kcna.ec.key.pem
+   sudo chmod 0644 /etc/comments/keys/kcna.ec.pub.pem
+   ```
+3. Add `[site.kcna]` (from `deploy/sites.example.toml`, including `email_theme = "dprk"` and `moderation_note`) to `/etc/comments/sites.toml`, then restart `comments.service`:
+   ```sh
+   sudo systemctl restart comments.service
+   curl -fsS 'http://127.0.0.1:8091/internal/export?site=kcna'
+   ```
+4. Update `kcna` CSP headers and `site-deploy` manifest, then trigger one rebuild:
+   ```sh
+   cd ~/kcna && git pull --ff-only
+   sudo install -m 0644 -o root -g root ~/kcna/deploy/nginx/kcna-headers.conf /etc/nginx/snippets/kcna-headers.conf
+   sudo nginx -t && sudo systemctl reload nginx
+
+   cd ~/vps && git pull --ff-only
+   sudo ./deploy/install.sh
+   sudo rm -f /home/deploy/.local/state/site-deploy/kcna.json /var/lib/site-deploy/kcna.json
+   sudo systemctl start site-deploy.service
+   site-status --site kcna
+   ```
+
+## Onboarding additional blogs (`go-blog`, etc.)
 
 1. Generate keypair: `comments-keygen -name <site> -out /etc/comments/keys` (`deploy:deploy 0600` on `.key.pem`, `0644` on `.pub.pem`).
 2. Add `[site.<site>]` to `/etc/comments/sites.toml` and `sudo systemctl restart comments.service`.

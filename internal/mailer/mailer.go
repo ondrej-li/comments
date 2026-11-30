@@ -22,6 +22,7 @@ type MagicLinkEmail struct {
 	To           string
 	SiteName     string
 	KickerPrefix string
+	Theme        string
 	PostURL      string
 	Author       string
 	Preview      string
@@ -195,6 +196,7 @@ func envelopeAddr(raw string) string {
 }
 
 type emailView struct {
+	Theme          string
 	Lang           string
 	SiteName       string
 	Kicker         string
@@ -220,6 +222,10 @@ func BuildMagicLinkMessage(msg MagicLinkEmail) (string, error) {
 	postURL := sanitizeHeader(msg.PostURL)
 	magicLink := sanitizeHeader(msg.MagicLink)
 	preview := truncateRunes(strings.TrimSpace(msg.Preview), 320)
+	theme := strings.ToLower(strings.TrimSpace(msg.Theme))
+	if theme == "juche" {
+		theme = "dprk"
+	}
 
 	var subject, plainText string
 	var view emailView
@@ -232,7 +238,41 @@ func BuildMagicLinkMessage(msg MagicLinkEmail) (string, error) {
 		return label
 	}
 
-	if strings.HasPrefix(strings.ToLower(msg.Lang), "cs") {
+	if theme == "dprk" {
+		kicker := "★ ÚSTŘEDNÍ TISKOVÁ KANCELÁŘ // PROVĚŘENÍ PŘÍSPĚVKU"
+		if kickerPrefix != "" {
+			kicker = "★ " + kickerPrefix + " // PROVĚŘENÍ PŘÍSPĚVKU"
+		}
+		subject = fmt.Sprintf("★ Potvrďte svůj soudružský příspěvek — %s", site)
+		plainText = fmt.Sprintf(
+			"Čest práci, soudruhu (%s)!\n\n"+
+				"Ústřední redakce archivu %s přijala váš soudružský příspěvek do lidové diskuze pod zprávou:\n%s\n\n"+
+				"Pro ověření spojení a potvrzení vašeho příspěvku klikněte prosím do 24 hodin na následující odkaz:\n\n"+
+				"%s\n\n"+
+				"Po ověření a rychlé ideově-bezpečnostní prověrce bude příspěvek během několika minut zveřejněn pod zprávou.\n\n"+
+				"Znění vašeho soudružského příspěvku:\n> %s\n\n"+
+				"Pokud jste tento příspěvek neodeslali, tuto depeši ignorujte — nic nebude zveřejněno.\n\n"+
+				"Čest práci! Džuče je věčné!\n",
+			author, site, postURL, magicLink, strings.ReplaceAll(preview, "\n", "\n> "),
+		)
+		view = emailView{
+			Theme:         "dprk",
+			Lang:          "cs",
+			SiteName:      site,
+			Kicker:        kicker,
+			Preheader:     "Čest práci, soudruhu! Klikněte do 24 hodin pro potvrzení vašeho příspěvku.",
+			Heading:       "Čest práci, soudruhu!",
+			Intro:         fmt.Sprintf("Vážený soudruhu / vážená soudružko (%s), ústřední redakce archivu %s přijala váš příspěvek do lidové diskuze. Kliknutím na tlačítko níže do 24 hodin potvrdíte spojení — po rychlé ideově-bezpečnostní prověrce se příspěvek během několika minut objeví pod zprávou.", author, site),
+			MetaLabel:     "Zpráva agentury KCNA",
+			MetaValue:     postURL,
+			QuoteLabel:    "Znění vašeho soudružského příspěvku",
+			QuoteText:     preview,
+			PrimaryLabel:  "★ Potvrdit soudružský příspěvek",
+			PrimaryURL:    magicLink,
+			FallbackLabel: "Pokud tlačítko nefunguje, vložte tento ověřovací odkaz přímo do prohlížeče:",
+			FooterNote:    "Pokud jste tento příspěvek neodeslali, tuto depeši ignorujte — nic nebude zveřejněno. Čest práci!",
+		}
+	} else if strings.HasPrefix(strings.ToLower(msg.Lang), "cs") {
 		subject = fmt.Sprintf("Potvrďte svůj komentář na %s", site)
 		plainText = fmt.Sprintf(
 			"Dobrý den (%s),\n\n"+
@@ -375,7 +415,11 @@ func BuildPublishedNoticeMessage(msg PublishedNoticeEmail) (string, error) {
 
 func buildMultipart(from, to, subject, plainText string, view emailView) (string, error) {
 	var htmlBuf bytes.Buffer
-	if err := emailHTMLTmpl.Execute(&htmlBuf, view); err != nil {
+	tmpl := emailHTMLTmpl
+	if view.Theme == "dprk" {
+		tmpl = dprkEmailHTMLTmpl
+	}
+	if err := tmpl.Execute(&htmlBuf, view); err != nil {
 		return "", fmt.Errorf("render email html: %w", err)
 	}
 
@@ -547,6 +591,178 @@ var emailHTMLTmpl = htmltmpl.Must(htmltmpl.New("email").Parse(`<!DOCTYPE html>
               </table>
             </td>
           </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
+`))
+
+// DPRK / Juche-themed light/dark-adaptive HTML email template for kcna.ondralinek.cz:
+// - Includes full-width 5-stripe DPRK flag bars (blue / white / red / white / blue) at top and bottom.
+// - Renders the DPRK national flag (Ramhongsaek Konghwagukki: blue bands, white fimbriations, wide red
+//   band with white circular disc and red five-pointed star) in pure Gmail/Apple-Mail/Outlook-safe HTML
+//   tables with zero external images (never blocked by email clients, crisp at any DPI).
+// - Preserves flag colors in dark mode while adapting card/text/surface tokens cleanly.
+var dprkEmailHTMLTmpl = htmltmpl.Must(htmltmpl.New("email-dprk").Parse(`<!DOCTYPE html>
+<html lang="{{ .Lang }}" xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <meta name="supported-color-schemes" content="light dark">
+  <title>{{ .Heading }}</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      supported-color-schemes: light dark;
+    }
+    body {
+      margin: 0;
+      padding: 0;
+      -webkit-text-size-adjust: 100%;
+      -ms-text-size-adjust: 100%;
+    }
+    @media (prefers-color-scheme: dark) {
+      .em-body, .em-outer {
+        background-color: #12141a !important;
+        color: #f0eeea !important;
+      }
+      .em-card {
+        background-color: #181b22 !important;
+        border-color: #2b303a !important;
+      }
+      .em-flag-blue {
+        background-color: #024fa2 !important;
+      }
+      .em-flag-white {
+        background-color: #ffffff !important;
+      }
+      .em-flag-red {
+        background-color: #ed1c27 !important;
+      }
+      .em-flag-disc {
+        background-color: #ffffff !important;
+        color: #ed1c27 !important;
+      }
+      .em-kicker {
+        color: #ff6b73 !important;
+      }
+      .em-heading {
+        color: #f0eeea !important;
+      }
+      .em-text {
+        color: #cfd3da !important;
+      }
+      .em-muted {
+        color: #98a0ad !important;
+      }
+      .em-quote {
+        background-color: #1f232d !important;
+        border-color: #ef3a45 !important;
+        color: #f0eeea !important;
+      }
+      .em-divider {
+        border-color: #2b303a !important;
+      }
+      .em-btn {
+        background-color: #ef3a45 !important;
+        color: #ffffff !important;
+        border-color: #ef3a45 !important;
+      }
+      .em-link {
+        color: #6ba8ea !important;
+      }
+      .em-slogan {
+        color: #e8c161 !important;
+      }
+    }
+  </style>
+</head>
+<body class="em-body" style="margin:0;padding:0;background-color:#f2ede4;color:#14161a;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+  <div style="display:none;max-height:0;overflow:hidden;opacity:0;font-size:1px;line-height:1px;color:transparent;">{{ .Preheader }}</div>
+  <table role="presentation" class="em-outer" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;background-color:#f2ede4;">
+    <tr>
+      <td align="center" style="padding:28px 16px;">
+        <table role="presentation" class="em-card" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:560px;width:100%;background-color:#ffffff;border:1px solid #dfd7c8;border-radius:6px;overflow:hidden;">
+          <!-- Top 5-stripe DPRK flag bar -->
+          <tr><td class="em-flag-blue" style="height:3px;line-height:3px;font-size:1px;background-color:#024fa2;">&nbsp;</td></tr>
+          <tr><td class="em-flag-white" style="height:2px;line-height:2px;font-size:1px;background-color:#ffffff;">&nbsp;</td></tr>
+          <tr><td class="em-flag-red" style="height:6px;line-height:6px;font-size:1px;background-color:#ed1c27;">&nbsp;</td></tr>
+          <tr><td class="em-flag-white" style="height:2px;line-height:2px;font-size:1px;background-color:#ffffff;">&nbsp;</td></tr>
+          <tr><td class="em-flag-blue" style="height:3px;line-height:3px;font-size:1px;background-color:#024fa2;">&nbsp;</td></tr>
+
+          <tr>
+            <td style="padding:26px 28px 24px 28px;">
+              <!-- Header with rendered DPRK national flag + kicker -->
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 16px 0;">
+                <tr>
+                  <td width="88" valign="middle" style="padding-right:14px;">
+                    <table role="img" aria-label="Vlajka Korejské lidově demokratické republiky" width="76" cellpadding="0" cellspacing="0" border="0" style="width:76px;border:1px solid #c9c0b1;border-radius:2px;overflow:hidden;">
+                      <tr><td class="em-flag-blue" style="height:6px;line-height:6px;font-size:1px;background-color:#024fa2;">&nbsp;</td></tr>
+                      <tr><td class="em-flag-white" style="height:2px;line-height:2px;font-size:1px;background-color:#ffffff;">&nbsp;</td></tr>
+                      <tr>
+                        <td class="em-flag-red" style="height:22px;background-color:#ed1c27;padding:2px 0 2px 13px;vertical-align:middle;">
+                          <div class="em-flag-disc" style="width:18px;height:18px;line-height:18px;border-radius:50%;background-color:#ffffff;color:#ed1c27;font-family:Georgia,'Times New Roman',serif;font-size:14px;font-weight:bold;text-align:center;">&#9733;</div>
+                        </td>
+                      </tr>
+                      <tr><td class="em-flag-white" style="height:2px;line-height:2px;font-size:1px;background-color:#ffffff;">&nbsp;</td></tr>
+                      <tr><td class="em-flag-blue" style="height:6px;line-height:6px;font-size:1px;background-color:#024fa2;">&nbsp;</td></tr>
+                    </table>
+                  </td>
+                  <td valign="middle">
+                    <p class="em-kicker" style="margin:0 0 3px 0;font-size:11px;font-weight:800;letter-spacing:0.12em;color:#d81f2a;text-transform:uppercase;">{{ .Kicker }}</p>
+                    <p class="em-muted" style="margin:0;font-family:Georgia,'Palatino Linotype',serif;font-size:13px;font-style:italic;color:#6b7280;">{{ .SiteName }} · Pjongjang / Praha</p>
+                  </td>
+                </tr>
+              </table>
+
+              <h1 class="em-heading" style="margin:0 0 12px 0;font-family:Georgia,'Palatino Linotype','Times New Roman',serif;font-size:24px;line-height:1.22;font-weight:700;color:#14161a;">{{ .Heading }}</h1>
+              <p class="em-text" style="margin:0 0 18px 0;font-size:15px;line-height:1.65;color:#33383f;">{{ .Intro }}</p>
+
+              <p class="em-muted" style="margin:0 0 4px 0;font-size:11px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:#6b7280;">{{ .MetaLabel }}</p>
+              <p style="margin:0 0 18px 0;font-size:14px;line-height:1.5;word-break:break-all;">
+                <a class="em-link" href="{{ .MetaValue }}" style="color:#0b4b8f;text-decoration:underline;">{{ .MetaValue }}</a>
+              </p>
+
+              <p class="em-muted" style="margin:0 0 6px 0;font-size:11px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:#6b7280;">{{ .QuoteLabel }}</p>
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 22px 0;">
+                <tr>
+                  <td class="em-quote" style="padding:12px 16px;background-color:#faf7f2;border-left:4px solid #d81f2a;border-radius:0 4px 4px 0;font-family:Georgia,'Palatino Linotype',serif;font-size:15px;line-height:1.65;color:#14161a;white-space:pre-wrap;word-break:break-word;">{{ .QuoteText }}</td>
+                </tr>
+              </table>
+
+              <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 20px 0;">
+                <tr>
+                  <td style="padding-bottom:8px;">
+                    <a class="em-btn" href="{{ .PrimaryURL }}" style="display:inline-block;padding:13px 22px;background-color:#d81f2a;color:#ffffff;border:1px solid #a5121b;border-radius:4px;font-size:15px;font-weight:700;letter-spacing:0.03em;text-decoration:none;line-height:1.2;">{{ .PrimaryLabel }}</a>
+                  </td>
+                </tr>
+              </table>
+
+              <p class="em-muted" style="margin:0 0 6px 0;font-size:12px;line-height:1.5;color:#6b7280;">{{ .FallbackLabel }}</p>
+              <p style="margin:0 0 20px 0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;word-break:break-all;">
+                <a class="em-link" href="{{ .PrimaryURL }}" style="color:#0b4b8f;text-decoration:underline;">{{ .PrimaryURL }}</a>
+              </p>
+
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td class="em-divider" style="border-top:1px solid #e4ded3;padding-top:16px;">
+                    <p class="em-muted" style="margin:0 0 6px 0;font-size:12px;line-height:1.5;color:#6b7280;">{{ .FooterNote }}</p>
+                    <p class="em-slogan" style="margin:0;font-size:11px;font-weight:800;letter-spacing:0.14em;text-transform:uppercase;color:#d81f2a;">&#9733; DŽUČE JE VĚČNÉ! &#9733; {{ .SiteName }}</p>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Bottom 5-stripe DPRK flag bar -->
+          <tr><td class="em-flag-blue" style="height:3px;line-height:3px;font-size:1px;background-color:#024fa2;">&nbsp;</td></tr>
+          <tr><td class="em-flag-white" style="height:2px;line-height:2px;font-size:1px;background-color:#ffffff;">&nbsp;</td></tr>
+          <tr><td class="em-flag-red" style="height:6px;line-height:6px;font-size:1px;background-color:#ed1c27;">&nbsp;</td></tr>
+          <tr><td class="em-flag-white" style="height:2px;line-height:2px;font-size:1px;background-color:#ffffff;">&nbsp;</td></tr>
+          <tr><td class="em-flag-blue" style="height:3px;line-height:3px;font-size:1px;background-color:#024fa2;">&nbsp;</td></tr>
         </table>
       </td>
     </tr>

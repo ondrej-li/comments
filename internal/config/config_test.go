@@ -98,11 +98,13 @@ func TestSiteOverridesAndInheritance(t *testing.T) {
 	cfg.SMTP.From = "noreply@ondralinek.cz"
 	cfg.Moderator.NotifyEmail = "me@ondralinek.cz"
 	cfg.Sites["kcna"] = config.SiteConfig{
-		Origin:      "https://kcna.example",
-		PubKey:      &key.PublicKey,
-		FromEmail:   "kcna-noreply@ondralinek.cz",
-		NotifyEmail: "kcna-mod@ondralinek.cz",
-		EmailPrefix: "KCNA",
+		Origin:         "https://kcna.example",
+		PubKey:         &key.PublicKey,
+		FromEmail:      "kcna-noreply@ondralinek.cz",
+		NotifyEmail:    "kcna-mod@ondralinek.cz",
+		EmailPrefix:    "KCNA",
+		EmailTheme:     "juche",
+		ModerationNote: "Satirical KCNA archive",
 	}
 	if err := cfg.ApplyDefaultsAndValidate(); err != nil {
 		t.Fatal(err)
@@ -121,6 +123,20 @@ func TestSiteOverridesAndInheritance(t *testing.T) {
 	}
 	if got := cfg.Sites["kcna"].EmailPrefix; got != "KCNA" {
 		t.Fatalf("kcna.EmailPrefix = %q", got)
+	}
+	if got := cfg.Sites["kcna"].EmailTheme; got != "dprk" {
+		t.Fatalf("kcna.EmailTheme = %q, want dprk", got)
+	}
+	if got := cfg.Sites["kcna"].ModerationNote; got != "Satirical KCNA archive" {
+		t.Fatalf("kcna.ModerationNote = %q", got)
+	}
+
+	bad := minimalConfig()
+	s := bad.Sites["ai"]
+	s.EmailTheme = "neon-pink"
+	bad.Sites["ai"] = s
+	if err := bad.ApplyDefaultsAndValidate(); err == nil {
+		t.Fatalf("expected error for unsupported email_theme")
 	}
 }
 

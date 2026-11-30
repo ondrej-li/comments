@@ -307,3 +307,84 @@ func TestBuildEscalationMessageContainsBothActions(t *testing.T) {
 		t.Fatalf("escalation email missing approve/reject links")
 	}
 }
+
+func TestBuildMagicLinkMessageDPRKThemeAndFlag(t *testing.T) {
+	raw, err := BuildMagicLinkMessage(MagicLinkEmail{
+		From:         "noreply@ondralinek.cz",
+		To:           "soudruh@example.cz",
+		SiteName:     "Novinky z KLDR",
+		KickerPrefix: "KCNA",
+		Theme:        "dprk",
+		PostURL:      "https://kcna.ondralinek.cz/2026/11/vedeni-vrchniho-vudce-v-umornem-vedru.html",
+		Author:       `Soudruh <img src=x onerror=alert(1)>`,
+		Preview:      `Čest práci! Džuče je věčné!`,
+		MagicLink:    "https://comments.ondralinek.cz/v1/verify?token=juche.123",
+		Lang:         "cs",
+	})
+	if err != nil {
+		t.Fatalf("BuildMagicLinkMessage(dprk): %v", err)
+	}
+
+	msg, err := mail.ReadMessage(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("mail.ReadMessage: %v", err)
+	}
+	dec := new(mime.WordDecoder)
+	subj, err := dec.DecodeHeader(msg.Header.Get("Subject"))
+	if err != nil {
+		t.Fatalf("DecodeHeader(Subject): %v", err)
+	}
+	if !strings.Contains(subj, "soudružský příspěvek") || !strings.Contains(subj, "Novinky z KLDR") {
+		t.Fatalf("unexpected DPRK subject: %q", subj)
+	}
+
+	_, params, err := mime.ParseMediaType(msg.Header.Get("Content-Type"))
+	if err != nil {
+		t.Fatalf("ParseMediaType: %v", err)
+	}
+	mr := multipart.NewReader(msg.Body, params["boundary"])
+	var plainPart, htmlPart string
+	for {
+		p, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("NextPart: %v", err)
+		}
+		b, _ := io.ReadAll(p)
+		if strings.HasPrefix(p.Header.Get("Content-Type"), "text/plain") {
+			plainPart = string(b)
+		} else if strings.HasPrefix(p.Header.Get("Content-Type"), "text/html") {
+			htmlPart = string(b)
+		}
+	}
+
+	for _, wantPlain := range []string{
+		"Čest práci, soudruhu",
+		"Džuče je věčné!",
+		"https://comments.ondralinek.cz/v1/verify?token=juche.123",
+	} {
+		if !strings.Contains(plainPart, wantPlain) {
+			t.Errorf("DPRK plain text missing %q:\n%s", wantPlain, plainPart)
+		}
+	}
+
+	for _, wantHTML := range []string{
+		`Vlajka Korejské lidově demokratické republiky`,
+		`em-flag-disc`,
+		`#024fa2`,
+		`#ed1c27`,
+		`Čest práci, soudruhu!`,
+		`Potvrdit soudružský příspěvek`,
+		`DŽUČE JE VĚČNÉ!`,
+		`&lt;img src=x onerror=alert(1)&gt;`,
+	} {
+		if !strings.Contains(htmlPart, wantHTML) {
+			t.Errorf("DPRK HTML part missing %q", wantHTML)
+		}
+	}
+	if strings.Contains(htmlPart, "<img src=x onerror=alert(1)>") {
+		t.Fatalf("DPRK HTML failed to escape untrusted author string")
+	}
+}

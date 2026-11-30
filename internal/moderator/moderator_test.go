@@ -104,6 +104,7 @@ func TestClassifierDecisionsAndFailClosed(t *testing.T) {
 			}
 			v, err := c.Classify(context.Background(), Input{
 				SiteName: "AI — Ondra Linek",
+				SiteNote: "Bilingual AI blog",
 				PostPath: "/posts/end-of-encryption/",
 				Lang:     "en",
 				Author:   "Reader",
