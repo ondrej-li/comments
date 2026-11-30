@@ -86,6 +86,33 @@ sudo install -m 0640 -o root -g comments ~/comments/deploy/sites.example.toml /e
 Check local Postfix policy for sending from `comments@ondralinek.cz` over `127.0.0.1:25`:
 - If Postfix allows unauthenticated localhost (`mynetworks = 127.0.0.0/8 [::1]/128`) with `From: comments@ondralinek.cz` and signs outbound mail via Rspamd DKIM, no extra SMTP auth is needed.
 - Ensure `comments@ondralinek.cz` either exists as an alias to `admin@ondralinek.cz` (or `me@ondralinek.cz`) in `/etc/postfix/virtual` so bounces/replies do not fail SPF/DMARC/sender checks — or set `smtp.from = "me@ondralinek.cz"` in `/etc/comments/sites.toml`.
+- **The EHLO name must be a fully-qualified domain name.** This box runs Postfix with
+  `smtpd_helo_restrictions = reject_non_fqdn_helo_hostname, reject_invalid_helo_hostname`, and it
+  applies that at `RCPT TO`. A Go SMTP client says `EHLO localhost` unless told otherwise, and
+  Postfix answers `504 5.5.2 <localhost>: Helo command rejected: need fully-qualified hostname` —
+  the comment then never gets its verification email and the failure is silent (the POST still
+  returns 200 by design). `comments-server` sends the domain of `[smtp] from` (`ondralinek.cz`)
+  unless `[smtp] helo` says otherwise. Verify with a real submission before declaring Step 4 done:
+
+  ```sh
+  python3 - <<'PY'
+  import smtplib
+  for name in ("ondralinek.cz", "localhost"):
+      s = smtplib.SMTP("127.0.0.1", 25, timeout=10, local_hostname=name)
+      s.ehlo()
+      s.mail("comments@ondralinek.cz")
+      try:
+          code, text = s.rcpt("admin@ondralinek.cz")
+          print(name, "RCPT", code, text.decode())
+      except smtplib.SMTPRecipientsRefused as refused:
+          code, text = list(refused.recipients.values())[0]
+          print(name, "RCPT refused", code, text.decode())
+      s.rset()
+      s.quit()
+  PY
+  # ondralinek.cz    RCPT 250 2.1.5 Ok
+  # localhost        RCPT refused 504 5.5.2 <localhost>: Helo command rejected: need fully-qualified hostname
+  ```
 
 ---
 

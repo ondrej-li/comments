@@ -34,6 +34,11 @@ type SMTPSender struct {
 	Password string
 	StartTLS bool
 	Timeout  time.Duration
+	// Helo is the name announced in EHLO. Empty derives it from the From domain.
+	// It cannot be left to net/smtp, which says "EHLO localhost": Postfix with
+	// reject_non_fqdn_helo_hostname refuses that at RCPT TO with 504 5.5.2, so
+	// every verification email would be rejected before it was queued.
+	Helo string
 }
 
 func (s *SMTPSender) SendMagicLink(ctx context.Context, msg MagicLinkEmail) error {
@@ -65,6 +70,14 @@ func (s *SMTPSender) SendMagicLink(ctx context.Context, msg MagicLinkEmail) erro
 		return fmt.Errorf("smtp client: %w", err)
 	}
 	defer func() { _ = client.Close() }()
+
+	helo := s.Helo
+	if helo == "" {
+		helo = HeloName(msg.From)
+	}
+	if err := client.Hello(helo); err != nil {
+		return fmt.Errorf("smtp EHLO %s: %w", helo, err)
+	}
 
 	if s.StartTLS {
 		if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
@@ -147,6 +160,21 @@ func BuildMessage(msg MagicLinkEmail) string {
 		"Auto-Submitted: auto-generated",
 	}
 	return strings.Join(headers, "\r\n") + "\r\n\r\n" + body
+}
+
+// HeloName is the EHLO name for a sender address: the domain of the From header,
+// which is the one name that is certain to be a fully-qualified domain the
+// receiving MTA is willing to accept.
+func HeloName(from string) string {
+	at := strings.LastIndex(from, "@")
+	if at < 0 {
+		return "localhost"
+	}
+	name := strings.Trim(strings.TrimSpace(from[at+1:]), "[]>")
+	if name == "" {
+		return "localhost"
+	}
+	return name
 }
 
 func sanitizeHeader(s string) string {
