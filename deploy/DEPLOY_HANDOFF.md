@@ -69,7 +69,11 @@ sudo install -m 0755 -o root -g root bin/comments-moderate /usr/local/bin/commen
 sudo install -m 0755 -o root -g root deploy/scripts/hugo-build-with-comments.sh /usr/local/bin/hugo-build-with-comments
 ```
 
-*(Note: if upgrading an existing `comments.db` created before moderation was added, either remove the empty test DB or recreate the table so the new `verified`/`rejected`/`escalated` columns and `CHECK` constraint apply cleanly.)*
+*(Note: if upgrading an existing `comments.db` created before moderation was added, either remove the empty test DB or recreate the table so the new `verified`/`rejected`/`escalated` columns and `CHECK` constraint apply cleanly. `migrate()` uses `CREATE TABLE IF NOT EXISTS`, so an old database keeps its old `CHECK (status IN ('pending','published'))` and every `verified` write then fails at runtime. Check with: `python3 -c "import sqlite3;print(sqlite3.connect('/var/lib/comments/comments.db').execute(\"select sql from sqlite_master where name='comments'\").fetchone()[0])"`.)*
+
+**Upgrade order matters.** `hugo-build-with-comments` now calls `comments-export`, which needs
+`/internal/export` on the *running* server. Install and restart `comments-server` **before** the
+new wrapper, or the next `site-deploy` fails and the old site is kept.
 
 ---
 
@@ -99,9 +103,15 @@ sudo chmod 0644 /etc/comments/keys/ai.ec.pub.pem
 ```sh
 sudo install -m 0640 -o root -g comments ~/comments/deploy/sites.example.toml /etc/comments/sites.toml
 
-# Provide DEEPSEEK_API_KEY to comments-moderate.service (0600 comments:comments):
-sudo install -m 0600 -o comments -g comments /dev/null /etc/comments/moderator.env
-# Write: DEEPSEEK_API_KEY=<key from /etc/agentbox/env or /etc/vpsagent/config.toml>
+# Provide DEEPSEEK_API_KEY to comments-moderate.service (0600 comments:comments).
+# The key on this box already lives in /etc/agentbox/env (and [llm] api_key in
+# /etc/vpsagent/config.toml); copy it without printing it:
+key=$(sudo sh -c 'grep -hoE "^[[:space:]]*(export[[:space:]]+)?DEEPSEEK_API_KEY=.*" /etc/agentbox/env \
+  | head -1 | sed -E "s/^(export[[:space:]]+)?DEEPSEEK_API_KEY=//; s/^[\"\x27]//; s/[\"\x27]$//"')
+printf 'DEEPSEEK_API_KEY=%s\n' "$key" | sudo install -m 0600 -o comments -g comments /dev/stdin /etc/comments/moderator.env
+unset key
+# Prove the unit will see it, without revealing it:
+sudo -u comments sh -c 'set -a; . /etc/comments/moderator.env; set +a; echo "key length ${#DEEPSEEK_API_KEY}"'
 ```
 
 Check local Postfix policy on `127.0.0.1:25`:
@@ -185,6 +195,16 @@ sudo systemctl start site-deploy.service
 site-status --site ai
 ```
 
+`site-deploy` skips a site whose commit and marker already match, so the first run after this
+change deploys nothing and mints no token. Either wait for `max_age` (five minutes) or force one
+rebuild by dropping the recorded state:
+
+```sh
+sudo rm -f /home/deploy/.local/state/site-deploy/ai.json /var/lib/site-deploy/ai.json
+sudo systemctl start site-deploy.service
+curl -fsS https://ai.ondralinek.cz/posts/end-of-encryption/ | grep -o 'data-comments-token' | head -1
+```
+
 ---
 
 ## Step 8 — End-to-end verification
@@ -199,7 +219,12 @@ site-status --site ai
      -H 'Content-Type: application/json' \
      -d '{"site":"ai","post":"/posts/end-of-encryption/","author":"Bad","email":"bad@example.com","body":"no sig"}'
    ```
-6. Run `web-launch-check https://ai.ondralinek.cz`.
+6. Run `web-launch-check https://ai.ondralinek.cz` — it is installed for the `agent`
+   account (`sudo -u agent -H bash -lc 'web-launch-check https://ai.ondralinek.cz'`), not on
+   `deploy`'s PATH.
+
+`sqlite3` is not installed on this host; use `python3 -c "import sqlite3; ..."` for the checks
+above.
 
 ---
 
