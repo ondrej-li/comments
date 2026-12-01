@@ -19,7 +19,13 @@ KCNA_DIR="${KCNA_DIR:-$DEPLOY_HOME/kcna}"
 
 echo "==> 1/6 Pulling latest comments and kcna checkouts"
 [ -d "$COMMENTS_DIR/.git" ] || git clone https://github.com/ondrej-li/comments.git "$COMMENTS_DIR"
+before="$(git -C "$COMMENTS_DIR" rev-parse HEAD)"
 git -C "$COMMENTS_DIR" pull --ff-only
+after="$(git -C "$COMMENTS_DIR" rev-parse HEAD)"
+# Bash buffers the script in memory; if git pull just updated this file, re-exec the fresh copy!
+if [ "$before" != "$after" ] && [ "${ENABLE_KCNA_REEXEC:-0}" != "1" ]; then
+  ENABLE_KCNA_REEXEC=1 exec "$COMMENTS_DIR/deploy/enable-kcna.sh" "$@"
+fi
 git -C "$KCNA_DIR" pull --ff-only
 
 echo "==> 2/6 Building & installing updated comments binaries"
