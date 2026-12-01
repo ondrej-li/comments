@@ -230,6 +230,14 @@ above.
 
 ## Onboarding `kcna.ondralinek.cz` (with DPRK email theme)
 
+One-command idempotent activation (run on the VPS as `deploy`, without outer `sudo`):
+
+```sh
+cd ~/comments && git pull --ff-only && bash ./deploy/enable-kcna.sh
+```
+
+Or step by step:
+
 1. Rebuild and install updated `comments-server` and `comments-moderate` binaries (for `email_theme = "dprk"` and `moderation_note`):
    ```sh
    cd ~/comments && git pull --ff-only
