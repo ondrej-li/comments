@@ -230,10 +230,10 @@ above.
 
 ## Onboarding `kcna.ondralinek.cz` (with DPRK email theme)
 
-One-command idempotent activation (run on the VPS as `deploy`, without outer `sudo`):
+One-command idempotent activation (run on the VPS as `deploy`, without outer `sudo` — pulls only public `comments` and `kcna` repos, no private `vps` SSH token needed):
 
 ```sh
-cd ~/comments && git pull --ff-only && bash ./deploy/enable-kcna.sh
+cd ~/comments && git pull --ff-only && ./deploy/enable-kcna.sh
 ```
 
 Or step by step:
