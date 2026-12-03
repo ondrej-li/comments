@@ -61,13 +61,59 @@ CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/comments-keygen   ./cm
 CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/comments-export   ./cmd/comments-export
 CGO_ENABLED=0 GOTOOLCHAIN=local go build -trimpath -o bin/comments-moderate ./cmd/comments-moderate
 
-sudo install -m 0755 -o root -g root bin/comments-server   /usr/local/bin/comments-server
 sudo install -m 0755 -o root -g root bin/comments-sign     /usr/local/bin/comments-sign
 sudo install -m 0755 -o root -g root bin/comments-keygen   /usr/local/bin/comments-keygen
 sudo install -m 0755 -o root -g root bin/comments-export   /usr/local/bin/comments-export
-sudo install -m 0755 -o root -g root bin/comments-moderate /usr/local/bin/comments-moderate
 sudo install -m 0755 -o root -g root deploy/scripts/hugo-build-with-comments.sh /usr/local/bin/hugo-build-with-comments
+
+# The two binaries that run as the `comments` account are installed by the agent
+# account from CI (see "Keeping the binaries current" below), so they live in a
+# directory that account owns and /usr/local/bin/<name> is only a symlink - the
+# unit keeps its path, and app-deploy can replace the file. Do this once:
+sudo install -d -m 0755 -o agent -g agent /var/lib/app-deploy/comments
+sudo install -m 0755 -o agent -g agent bin/comments-server   /var/lib/app-deploy/comments/comments-server
+sudo install -m 0755 -o agent -g agent bin/comments-moderate /var/lib/app-deploy/comments/comments-moderate
+sudo ln -sfn /var/lib/app-deploy/comments/comments-server   /usr/local/bin/comments-server
+sudo ln -sfn /var/lib/app-deploy/comments/comments-moderate /usr/local/bin/comments-moderate
 ```
+
+**Why only three of the five are root-owned.** `comments-sign`, `comments-export`
+and `comments-keygen` are executed by the *site build*, which runs as `deploy`,
+and `deploy` has full sudo. A file the agent account could rewrite there would be
+a path to root, so those stay root-owned and are updated by hand. `comments-server`
+and `comments-moderate` run as the `comments` account inside their units, so the
+agent installing them only reaches that account. Do not "simplify" this by moving
+all five into the agent's directory, and do not have the build call a binary from
+there.
+
+### Keeping the binaries current
+
+Pushing to `main` is enough for the two daemons — no checkout, no build step:
+
+1. `CI` uploads `comments-linux-arm64` (`linux/arm64`, stripped) for every push to
+   `main`.
+2. On the VPS box, `app-deploy.timer` (agent account, every 5 min) takes the
+   newest **successful** run, installs `comments-server` and `comments-moderate`
+   into `/var/lib/app-deploy/comments/`, restarts `comments.service` once, and
+   checks `http://127.0.0.1:8091/healthz`. A failed check puts both files back,
+   restarts, and mails `admin@ondralinek.cz`.
+
+```sh
+app-deploy status                          # what is running vs. what CI built
+app-deploy run --app comments --dry-run    # what a deploy would do
+sudo vps-site service logs comments.service
+```
+
+`comments.service` runs as its own account, which `vps-site service install`
+refuses by design, so its name is listed in `/etc/site-deploy/adoptable-units`:
+that grants the agent account start/stop/restart/status/logs for it (never
+install, edit or remove). Without that line `app-deploy` cannot restart the unit
+and reports `restart failed ... is not a unit this helper may control`.
+
+The other three executables and `hugo-build-with-comments` are **not** deployed
+automatically. When they change, run the matching `sudo install` lines from a
+fresh `~/comments` checkout and rebuild the affected sites (`site-deploy run`)
+so `data/comments_published.json` matches the new format.
 
 *(Note: if upgrading an existing `comments.db` created before moderation was added, either remove the empty test DB or recreate the table so the new `verified`/`rejected`/`escalated` columns and `CHECK` constraint apply cleanly. `migrate()` uses `CREATE TABLE IF NOT EXISTS`, so an old database keeps its old `CHECK (status IN ('pending','published'))` and every `verified` write then fails at runtime. Check with: `python3 -c "import sqlite3;print(sqlite3.connect('/var/lib/comments/comments.db').execute(\"select sql from sqlite_master where name='comments'\").fetchone()[0])"`.)*
 
@@ -132,6 +178,12 @@ sudo install -m 0644 -o root -g root ~/comments/deploy/systemd/comments-moderate
 sudo install -m 0644 -o root -g root ~/comments/deploy/systemd/comments-moderate.timer   /etc/systemd/system/comments-moderate.timer
 sudo systemctl daemon-reload
 sudo systemctl enable --now comments.service comments-moderate.timer
+
+# Let the agent account restart the unit it deploys binaries into. One name per
+# line; the file is root-owned and read by vps-site (publish/../deploy/install.sh
+# writes it, and a manual edit is fine).
+grep -qx comments.service /etc/site-deploy/adoptable-units ||
+    echo comments.service | sudo tee -a /etc/site-deploy/adoptable-units
 
 curl -fsS http://127.0.0.1:8091/healthz
 curl -fsS 'http://127.0.0.1:8091/internal/export?site=ai'
