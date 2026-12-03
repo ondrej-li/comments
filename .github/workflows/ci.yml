@@ -39,3 +39,22 @@ jobs:
           CGO_ENABLED=0 go build -trimpath -o bin/comments-keygen ./cmd/comments-keygen
           CGO_ENABLED=0 go build -trimpath -o bin/comments-export ./cmd/comments-export
           CGO_ENABLED=0 go build -trimpath -o bin/comments-moderate ./cmd/comments-moderate
+
+      # The VPS is arm64, so the binaries that run there have to be built for it.
+      # app-deploy installs this artifact on the box; nothing compiles there.
+      - name: Build Linux arm64 binaries
+        run: |
+          mkdir -p arm64
+          for cmd in comments-server comments-sign comments-keygen comments-export comments-moderate; do
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
+              -ldflags="-s -w" -o "arm64/$cmd" "./cmd/$cmd"
+          done
+          file arm64/*
+
+      - name: Upload Linux arm64 binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: comments-linux-arm64
+          path: arm64/*
+          if-no-files-found: error
+          retention-days: 7
