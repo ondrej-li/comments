@@ -11,6 +11,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	ccrypto "github.com/ondrej-li/comments/internal/crypto"
+	"github.com/ondrej-li/comments/internal/pow"
 )
 
 // Config holds the full runtime configuration for comments-server and comments-moderate.
@@ -76,6 +77,8 @@ type SiteConfig struct {
 	EmailPrefix    string `toml:"email_prefix"`
 	EmailTheme     string `toml:"email_theme"`
 	ModerationNote string `toml:"moderation_note"`
+	PoWBits        int    `toml:"pow_bits"`
+	PoWRounds      int    `toml:"pow_rounds"`
 
 	// Populated during Load/Compile.
 	ID              string           `toml:"-"`
@@ -225,6 +228,15 @@ func (c *Config) ApplyDefaultsAndValidate() error {
 			return fmt.Errorf("site %q: unsupported email_theme %q (expected default or dprk)", id, site.EmailTheme)
 		}
 		site.ModerationNote = strings.TrimSpace(site.ModerationNote)
+		if site.PoWBits < 0 || site.PoWBits > pow.MaxBits {
+			return fmt.Errorf("site %q: pow_bits must be between 0 and %d", id, pow.MaxBits)
+		}
+		if site.PoWRounds < 0 || site.PoWRounds > pow.MaxRounds {
+			return fmt.Errorf("site %q: pow_rounds must be between 0 and %d", id, pow.MaxRounds)
+		}
+		if site.PoWBits > 0 && site.PoWRounds == 0 {
+			site.PoWRounds = pow.DefaultRounds
+		}
 		switch {
 		case site.PubKey != nil:
 			// Already populated (e.g. tests).

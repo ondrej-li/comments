@@ -20,6 +20,7 @@ import (
 	"github.com/ondrej-li/comments/internal/config"
 	ccrypto "github.com/ondrej-li/comments/internal/crypto"
 	"github.com/ondrej-li/comments/internal/mailer"
+	"github.com/ondrej-li/comments/internal/pow"
 	"github.com/ondrej-li/comments/internal/server"
 	"github.com/ondrej-li/comments/internal/store"
 )
@@ -65,6 +66,7 @@ func (m *mockMailer) lastMagic() mailer.MagicLinkEmail {
 }
 
 type testEnv struct {
+	cfg       *config.Config
 	srv       *server.Server
 	store     *store.Store
 	aiPriv    *ecdsa.PrivateKey
@@ -143,6 +145,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	t.Cleanup(func() { _ = st.Close() })
 
 	env := &testEnv{
+		cfg:       cfg,
 		store:     st,
 		aiPriv:    aiPriv,
 		kcnaPriv:  kcnaPriv,
@@ -416,5 +419,98 @@ func TestKCNADPRKMagicLinkAndVerifyPage(t *testing.T) {
 		if !strings.Contains(html, want) {
 			t.Errorf("verify page missing %q:\n%s", want, html)
 		}
+	}
+}
+
+func TestPoWEnforcementAndCORS(t *testing.T) {
+	env := newTestEnv(t)
+	site := env.cfg.Sites["ai"]
+	site.PoWBits = 10
+	site.PoWRounds = 4
+	env.cfg.Sites["ai"] = site
+
+	// CORS preflight must advertise X-Comments-PoW.
+	optReq := httptest.NewRequest(http.MethodOptions, "/v1/comments", nil)
+	optReq.Header.Set("Origin", "https://ai.ondralinek.cz")
+	optRR := httptest.NewRecorder()
+	env.srv.ServeHTTP(optRR, optReq)
+	if optRR.Code != http.StatusNoContent {
+		t.Fatalf("OPTIONS status = %d, want 204", optRR.Code)
+	}
+	if !strings.Contains(optRR.Header().Get("Access-Control-Allow-Headers"), "X-Comments-PoW") {
+		t.Fatalf("CORS Allow-Headers missing X-Comments-PoW: %q", optRR.Header().Get("Access-Control-Allow-Headers"))
+	}
+
+	aiToken, _, _ := ccrypto.SignBuildToken("ai", env.aiPriv, env.now)
+	payload := map[string]string{
+		"site":   "ai",
+		"post":   "/posts/pow-test/",
+		"lang":   "en",
+		"author": "Alice",
+		"email":  "alice@example.com",
+		"body":   "Proof of work test comment.",
+	}
+	raw, _ := json.Marshal(payload)
+
+	// 1. Missing PoW -> HTTP 200 silent drop, no email.
+	nonce1, _ := ccrypto.RandomHex(16)
+	ts := env.now.Unix()
+	tsStr := strconv.FormatInt(ts, 10)
+	sig1 := ccrypto.SignRequest(aiToken, "POST", "ai", "/posts/pow-test/", ts, nonce1, raw)
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/comments", bytes.NewReader(raw))
+	req1.RemoteAddr = "198.51.100.70:4444"
+	req1.Header.Set("Origin", "https://ai.ondralinek.cz")
+	req1.Header.Set("X-Comments-Token", aiToken)
+	req1.Header.Set("X-Comments-Timestamp", tsStr)
+	req1.Header.Set("X-Comments-Nonce", nonce1)
+	req1.Header.Set("X-Comments-Signature", sig1)
+	rr1 := httptest.NewRecorder()
+	env.srv.ServeHTTP(rr1, req1)
+	if rr1.Code != http.StatusOK {
+		t.Fatalf("missing PoW expected HTTP 200, got %d", rr1.Code)
+	}
+	if env.mailer.magicCount() != 0 {
+		t.Fatalf("missing PoW should not send email, got %d", env.mailer.magicCount())
+	}
+
+	// 2. Invalid PoW -> HTTP 200 silent drop, no email.
+	nonce2, _ := ccrypto.RandomHex(16)
+	sig2 := ccrypto.SignRequest(aiToken, "POST", "ai", "/posts/pow-test/", ts, nonce2, raw)
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/comments", bytes.NewReader(raw))
+	req2.RemoteAddr = "198.51.100.71:4444"
+	req2.Header.Set("Origin", "https://ai.ondralinek.cz")
+	req2.Header.Set("X-Comments-Token", aiToken)
+	req2.Header.Set("X-Comments-Timestamp", tsStr)
+	req2.Header.Set("X-Comments-Nonce", nonce2)
+	req2.Header.Set("X-Comments-Signature", sig2)
+	req2.Header.Set("X-Comments-PoW", "0,0,0,0")
+	rr2 := httptest.NewRecorder()
+	env.srv.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("invalid PoW expected HTTP 200, got %d", rr2.Code)
+	}
+	if env.mailer.magicCount() != 0 {
+		t.Fatalf("invalid PoW should not send email, got %d", env.mailer.magicCount())
+	}
+
+	// 3. Valid PoW -> accepted, magic link sent.
+	nonce3, _ := ccrypto.RandomHex(16)
+	sig3 := ccrypto.SignRequest(aiToken, "POST", "ai", "/posts/pow-test/", ts, nonce3, raw)
+	proof := pow.Solve("ai", "/posts/pow-test/", tsStr, nonce3, pow.BodyHashHex(raw), 10, 4)
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/comments", bytes.NewReader(raw))
+	req3.RemoteAddr = "198.51.100.72:4444"
+	req3.Header.Set("Origin", "https://ai.ondralinek.cz")
+	req3.Header.Set("X-Comments-Token", aiToken)
+	req3.Header.Set("X-Comments-Timestamp", tsStr)
+	req3.Header.Set("X-Comments-Nonce", nonce3)
+	req3.Header.Set("X-Comments-Signature", sig3)
+	req3.Header.Set("X-Comments-PoW", proof)
+	rr3 := httptest.NewRecorder()
+	env.srv.ServeHTTP(rr3, req3)
+	if rr3.Code != http.StatusOK {
+		t.Fatalf("valid PoW expected HTTP 200, got %d", rr3.Code)
+	}
+	if env.mailer.magicCount() != 1 {
+		t.Fatalf("valid PoW expected 1 email sent, got %d", env.mailer.magicCount())
 	}
 }

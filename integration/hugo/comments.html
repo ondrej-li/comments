@@ -5,6 +5,10 @@
     {{- $token = . -}}
   {{- end -}}
 {{- end -}}
+{{- $powWorker := "" -}}
+{{- with resources.Get "js/comments-pow-worker.js" -}}
+  {{- $powWorker = (. | minify | fingerprint "sha256").RelPermalink -}}
+{{- end -}}
 {{- $comments := slice -}}
 {{- with site.Data.comments_published -}}
   {{- with .posts -}}
@@ -26,6 +30,16 @@
   data-comments-url="{{ .Permalink }}"
   data-comments-lang="{{ site.Language.Lang }}"
   data-comments-token="{{ $token }}"
+  {{- with $cfg.pow_bits }}
+  data-comments-pow-bits="{{ . }}"
+  {{- end }}
+  {{- with $cfg.pow_rounds }}
+  data-comments-pow-rounds="{{ . }}"
+  {{- end }}
+  {{- with $powWorker }}
+  data-comments-pow-worker="{{ . }}"
+  {{- end }}
+  data-msg-verifying="{{ i18n "comments_verifying" }}"
   data-msg-sending="{{ i18n "comments_sending" }}"
   data-msg-sent="{{ i18n "comments_sent" }}"
   data-msg-submit-error="{{ i18n "comments_submit_error" }}"
