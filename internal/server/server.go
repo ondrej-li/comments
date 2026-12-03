@@ -21,6 +21,7 @@ import (
 	"github.com/ondrej-li/comments/internal/config"
 	ccrypto "github.com/ondrej-li/comments/internal/crypto"
 	"github.com/ondrej-li/comments/internal/mailer"
+	"github.com/ondrej-li/comments/internal/pow"
 	"github.com/ondrej-li/comments/internal/ratelimit"
 	"github.com/ondrej-li/comments/internal/store"
 )
@@ -30,6 +31,7 @@ const (
 	headerTimestamp = "X-Comments-Timestamp"
 	headerNonce     = "X-Comments-Nonce"
 	headerSignature = "X-Comments-Signature"
+	headerPoW       = "X-Comments-PoW"
 
 	maxPostBodyBytes = 16 * 1024
 	maxAuthorRunes   = 80
@@ -563,6 +565,12 @@ func (s *Server) verifySignedRequest(r *http.Request, method string, siteCfg con
 	if err := ccrypto.VerifyRequest(token, method, siteCfg.ID, post, ts, nonce, body, sig, now, maxSkew); err != nil {
 		return err
 	}
+	if siteCfg.PoWBits > 0 {
+		powHeader := strings.TrimSpace(r.Header.Get(headerPoW))
+		if err := pow.Verify(siteCfg.ID, post, tsStr, nonce, pow.BodyHashHex(body), powHeader, siteCfg.PoWBits, siteCfg.PoWRounds); err != nil {
+			return err
+		}
+	}
 	if !s.nonces.CheckAndMark(siteCfg.ID+":"+method+":"+nonce, now) {
 		return errors.New("replayed nonce")
 	}
@@ -572,7 +580,7 @@ func (s *Server) verifySignedRequest(r *http.Request, method string, siteCfg con
 func (s *Server) writeCORSHeaders(w http.ResponseWriter, origin string) {
 	w.Header().Set("Access-Control-Allow-Origin", origin)
 	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+headerToken+", "+headerTimestamp+", "+headerNonce+", "+headerSignature)
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+headerToken+", "+headerTimestamp+", "+headerNonce+", "+headerSignature+", "+headerPoW)
 	w.Header().Set("Access-Control-Max-Age", "86400")
 	w.Header().Set("Vary", "Origin")
 }

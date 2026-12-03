@@ -168,3 +168,38 @@ func TestInvalidEmailAddressesRejected(t *testing.T) {
 		})
 	}
 }
+
+func TestPoWConfigDefaultsAndValidation(t *testing.T) {
+	cfg := minimalConfig()
+	s := cfg.Sites["ai"]
+	s.PoWBits = 17
+	cfg.Sites["ai"] = s
+	if err := cfg.ApplyDefaultsAndValidate(); err != nil {
+		t.Fatalf("valid pow_bits rejected: %v", err)
+	}
+	if got := cfg.Sites["ai"].PoWRounds; got != 4 {
+		t.Fatalf("default PoWRounds = %d, want 4", got)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		bits   int
+		rounds int
+	}{
+		{"negative bits", -1, 0},
+		{"too many bits", 33, 4},
+		{"negative rounds", 17, -1},
+		{"too many rounds", 17, 17},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := minimalConfig()
+			st := c.Sites["ai"]
+			st.PoWBits = tc.bits
+			st.PoWRounds = tc.rounds
+			c.Sites["ai"] = st
+			if err := c.ApplyDefaultsAndValidate(); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}
