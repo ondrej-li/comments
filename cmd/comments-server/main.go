@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -18,9 +19,20 @@ import (
 	"github.com/ondrej-li/comments/internal/store"
 )
 
+// version is the build stamp CI injects with -ldflags "-X main.version=<sha>".
+// It is logged at startup so "what is running here?" has an answer without
+// guessing from file mtimes.
+var version = "dev"
+
 func main() {
 	cfgPath := flag.String("config", "/etc/comments/sites.toml", "path to TOML configuration file")
+	showVersion := flag.Bool("version", false, "print the build version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -68,7 +80,7 @@ func main() {
 	}
 
 	go func() {
-		logger.Info("comments-server listening", "addr", cfg.Server.Listen, "sites", len(cfg.Sites))
+		logger.Info("comments-server listening", "addr", cfg.Server.Listen, "sites", len(cfg.Sites), "version", version)
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("http server error", "err", err)
 			stop()

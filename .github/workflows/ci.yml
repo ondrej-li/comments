@@ -33,21 +33,37 @@ jobs:
         run: go test -race -count=1 ./...
 
       - name: Build binaries
+        env:
+          # Stamped into comments-server so the journal line at startup names the
+          # commit it was built from: the box installs what CI builds, and without
+          # this "which commit is running?" is answered by file mtimes and hope.
+          VERSION: ${{ github.sha }}
         run: |
-          CGO_ENABLED=0 go build -trimpath -o bin/comments-server ./cmd/comments-server
+          CGO_ENABLED=0 go build -trimpath -ldflags="-X main.version=${VERSION:0:7}" \
+            -o bin/comments-server ./cmd/comments-server
           CGO_ENABLED=0 go build -trimpath -o bin/comments-sign ./cmd/comments-sign
           CGO_ENABLED=0 go build -trimpath -o bin/comments-keygen ./cmd/comments-keygen
           CGO_ENABLED=0 go build -trimpath -o bin/comments-export ./cmd/comments-export
           CGO_ENABLED=0 go build -trimpath -o bin/comments-moderate ./cmd/comments-moderate
 
+          # The stamp is only useful if it survives the flags: prove it here, on
+          # the runner's own architecture, rather than after a deploy.
+          [ "$(./bin/comments-server -version)" = "${VERSION:0:7}" ]
+
       # The VPS is arm64, so the binaries that run there have to be built for it.
       # app-deploy installs this artifact on the box; nothing compiles there.
       - name: Build Linux arm64 binaries
+        env:
+          VERSION: ${{ github.sha }}
         run: |
           mkdir -p arm64
           for cmd in comments-server comments-sign comments-keygen comments-export comments-moderate; do
+            ldflags="-s -w"
+            if [ "$cmd" = comments-server ]; then
+              ldflags="-s -w -X main.version=${VERSION:0:7}"
+            fi
             CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-              -ldflags="-s -w" -o "arm64/$cmd" "./cmd/$cmd"
+              -ldflags="$ldflags" -o "arm64/$cmd" "./cmd/$cmd"
           done
           file arm64/*
 
