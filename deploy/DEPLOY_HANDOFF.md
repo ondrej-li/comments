@@ -104,6 +104,16 @@ app-deploy run --app comments --dry-run    # what a deploy would do
 sudo vps-site service logs comments.service
 ```
 
+`comments-server` prints the commit it was built from at startup, so the running
+binary can be identified without guessing from file mtimes:
+
+```sh
+sudo vps-site service logs comments.service | grep listening
+#   ... msg="comments-server listening" addr=127.0.0.1:8091 sites=2 version=014afb7
+/var/lib/app-deploy/comments/comments-server -version
+#   014afb7
+```
+
 `comments.service` runs as its own account, which `vps-site service install`
 refuses by design, so its name is listed in `/etc/site-deploy/adoptable-units`:
 that grants the agent account start/stop/restart/status/logs for it (never
